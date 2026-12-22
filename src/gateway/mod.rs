@@ -4,8 +4,10 @@
 //! newer than this code.
 
 mod headers;
+mod list;
 mod proxy;
 mod stats;
 
+pub use list::list;
 pub use proxy::{LARGEST_REQUEST, Target, forward, handle};
 pub use stats::{Stats, Summary};

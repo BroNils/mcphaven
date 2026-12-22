@@ -34,6 +34,12 @@ mcphaven now listens on `127.0.0.1:3220`. Put a reverse proxy with HTTPS in fron
 
 Every server gets an address like `https://mcp.example.com/mcp/<key>/<name>`. The dashboard shows how to use it.
 
+`https://mcp.example.com/mcp/<key>/` lists all of them as an MCP configuration. A script can pass it on at every start, and servers you add later are simply there:
+
+```sh
+claude --mcp-config "$(curl -fsS https://mcp.example.com/mcp/<key>/)"
+```
+
 ## Who can use it
 
 - Whoever knows the **key** in the address can use your servers. Treat an address like a password. If one leaks, replace the key in the dashboard; all old addresses stop working at once.

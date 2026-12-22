@@ -13,6 +13,7 @@ use tokio::{
     sync::{Mutex, MutexGuard},
     task,
 };
+use url::Url;
 
 use crate::{
     admin::Sessions,
@@ -65,6 +66,12 @@ impl Haven {
     /// Like `registry`, for holding on to it across an `await`.
     pub fn registry_owned(&self) -> Arc<Registry> {
         self.registry.load_full()
+    }
+
+    /// Address of every server, up to its name. Contains the key.
+    pub fn endpoint(&self) -> Url {
+        let path = format!("mcp/{}/", self.registry.load().key);
+        self.config.public_url.join(&path).expect("a key is a valid path")
     }
 
     pub fn runner_online(&self) -> bool {

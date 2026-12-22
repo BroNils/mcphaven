@@ -111,6 +111,11 @@ async fn only_the_right_key_opens_anything() {
     let foreign = gateway.http.post(&address).header("origin", "https://evil.example").send().await.unwrap();
     assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
 
+    let endpoint = address.strip_suffix("open").unwrap();
+    let listed: Value = gateway.http.get(endpoint).send().await.unwrap().json().await.unwrap();
+    assert_eq!(listed, json!({ "mcpServers": { "open": { "type": "http", "url": address } } }));
+    assert_eq!(get(format!("{}/mcp/wrong/", gateway.url)).await, StatusCode::NOT_FOUND);
+
     assert_eq!(gateway.post("/api/key", json!({})).await.status(), StatusCode::NO_CONTENT);
     assert_eq!(get(address).await, StatusCode::NOT_FOUND, "a replaced key stops working at once");
     assert_eq!(get(gateway.address("open").await).await, StatusCode::OK);

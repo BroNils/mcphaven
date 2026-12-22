@@ -50,9 +50,8 @@ struct ServerView {
 
 pub async fn state(State(haven): Shared) -> Json<StateView> {
     let registry = haven.registry();
-    let endpoint = haven.config.public_url.join(&format!("mcp/{}/", registry.key)).expect("a key is a valid path");
     Json(StateView {
-        endpoint: endpoint.into(),
+        endpoint: haven.endpoint().into(),
         runner_online: haven.runner.as_ref().map(|_| haven.runner_online()),
         servers: registry.servers.values().map(|server| view(server)).collect(),
     })

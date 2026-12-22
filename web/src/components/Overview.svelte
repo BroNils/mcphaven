@@ -38,6 +38,11 @@
     <Copyable label={text.forOthers} value={configuration(servers, state.endpoint)} endpoint={state.endpoint} />
   </section>
   <section>
+    <h2>{text.forScripts}</h2>
+    <p class="soft">{text.forScriptsHint}</p>
+    <Copyable label={text.forScripts} value={state.endpoint} endpoint={state.endpoint} />
+  </section>
+  <section>
     <p>{text.secretNote}</p>
     <Confirm
       label={text.replaceKey}

@@ -38,6 +38,8 @@ pub async fn run(config: ServeConfig) -> anyhow::Result<()> {
 pub fn router(haven: Arc<Haven>) -> Router {
     Router::new()
         .route("/mcp/{key}/{name}", any(gateway::handle))
+        .route("/mcp/{key}/", get(gateway::list))
+        .route("/mcp/{key}", get(gateway::list))
         .route("/oauth/callback", get(oauth::callback))
         .route("/oauth/client.json", get(oauth::client_metadata))
         .route("/healthz", get(async || "ok"))
