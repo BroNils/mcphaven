@@ -54,9 +54,26 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.platform }}
           cache-to: type=gha,scope=${{ matrix.platform }},mode=max
 
+  smoke:
+    needs: image
+    strategy:
+      matrix:
+        platform: [amd64, arm64]
+    runs-on: ${{ matrix.platform == 'arm64' && 'ubuntu-24.04-arm' || 'ubuntu-24.04' }}
+    permissions:
+      contents: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
+        with: { registry: ghcr.io, username: "${{ github.actor }}", password: "${{ github.token }}" }
+      - run: scripts/smoke.sh
+        env:
+          MCPHAVEN_VERSION: ${{ github.sha }}-${{ matrix.platform }}
+
   # One name for both platforms: `edge` and the commit for main, the version and `latest` for a tag.
   publish:
-    needs: image
+    needs: smoke
     runs-on: ubuntu-24.04
     permissions:
       packages: write
