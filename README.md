@@ -32,6 +32,8 @@ docker compose up -d --wait
 
 mcphaven now listens on `127.0.0.1:3220`. Put a reverse proxy with HTTPS in front of it; [`deploy/nginx.conf.example`](deploy/nginx.conf.example) is a complete nginx site. Then open your domain, sign in and add a server.
 
+**Behind Cloudflare?** Set the DNS record to "DNS only". Bot Fight Mode, which many zones have switched on, challenges requests from data centers. That blocks cloud sessions and also login servers, which look up `/oauth/client.json` before they show their login page.
+
 Every server gets an address like `https://mcp.example.com/mcp/<key>/<name>`. The dashboard shows how to use it.
 
 `https://mcp.example.com/mcp/<key>/` lists all of them as an MCP configuration. A script can pass it on at every start, and servers you add later are simply there:
