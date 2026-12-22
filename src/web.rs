@@ -29,8 +29,9 @@ pub async fn serve(uri: Uri) -> Response<Body> {
     let headers = response.headers_mut();
     let kind = HeaderValue::from_str(content_type(path)).expect("a known type");
     headers.insert(header::CONTENT_TYPE, kind);
-    // Names under assets/ contain a hash of their content.
-    let caching = if path.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-cache" };
+    // Names under assets/ contain a hash of their content. The page itself must arrive as it is: proxies such as Cloudflare
+    // like to add scripts, which the policy below forbids.
+    let caching = if path.starts_with("assets/") { "public, max-age=31536000, immutable" } else { "no-cache, no-transform" };
     headers.insert(header::CACHE_CONTROL, HeaderValue::from_static(caching));
     headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static(POLICY));
     headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
