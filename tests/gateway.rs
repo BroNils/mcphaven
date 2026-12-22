@@ -205,8 +205,12 @@ async fn two_accounts_at_one_address_stay_apart_in_a_restore() {
     let backup = gateway.http.get(format!("{}/api/backup", gateway.url)).send().await.unwrap().bytes().await.unwrap();
     gateway.post("/api/restore", json!({ "file": STANDARD.encode(backup) })).await;
     let token = async |name: &str| {
-        gateway.http.post(gateway.address(name).await).json(&echo("x")).send().await.unwrap();
-        guarded.state.seen.lock().unwrap().last().unwrap()["authorization"].clone()
+        // Marked, because the gateway looks at both servers on its own after a restore.
+        let request = gateway.http.post(gateway.address(name).await).header("mcp-name", name);
+        request.json(&echo("x")).send().await.unwrap();
+        let seen = guarded.state.seen.lock().unwrap();
+        let marked = seen.iter().find(|headers| headers.get("mcp-name").is_some_and(|value| value == name));
+        marked.unwrap()["authorization"].clone()
     };
     assert_eq!(
         (token("work").await, token("alt").await),
