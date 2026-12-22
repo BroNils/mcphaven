@@ -4,25 +4,40 @@ mod model;
 mod server;
 mod store;
 
-pub use model::{OAuthClient, ServerSpec, Transport, slug};
+pub use model::{Key, OAuthClient, ServerSpec, Transport, new_home, slug};
 pub use server::{Live, Server};
 pub use store::Store;
 
 use std::{collections::BTreeMap, sync::Arc};
 
+use url::Url;
+
+use crate::util;
 use model::{SavedServer, Snapshot};
 
 /// An immutable view of the configuration. Requests read it without locks; changes build a new one and swap it in.
 #[derive(Clone)]
 pub struct Registry {
-    /// The secret path segment every MCP client has to know.
-    pub key: String,
+    /// By the name the person gave them.
+    pub keys: BTreeMap<String, Key>,
     pub servers: BTreeMap<String, Arc<Server>>,
+    /// Where to send a message when a server stops working.
+    pub notify: Option<Url>,
 }
 
 impl Registry {
     fn empty() -> Self {
-        Self { key: crate::util::random_token::<24>(), servers: BTreeMap::new() }
+        Self { keys: [("default".to_owned(), Key::new(None))].into(), servers: BTreeMap::new(), notify: None }
+    }
+
+    /// The key a client presented, with its name. Looks at every key, so that the time it takes says nothing.
+    pub fn key(&self, presented: &str) -> Option<(&str, &Key)> {
+        self.keys.iter().fold(
+            None,
+            |found, (name, key)| {
+                if util::same_secret(presented, &key.secret) { Some((name.as_str(), key)) } else { found }
+            },
+        )
     }
 
     /// Adds a server, or replaces the one with the same name.
@@ -31,12 +46,41 @@ impl Registry {
         self.servers.insert(spec.name.clone(), Arc::new(Server { spec, live }));
     }
 
+    pub fn rename(&mut self, old: &str, new: &str) {
+        let Some(server) = self.servers.remove(old) else { return };
+        self.servers.insert(new.to_owned(), server);
+        for servers in self.keys.values_mut().filter_map(|key| key.servers.as_mut()) {
+            if servers.remove(old) {
+                servers.insert(new.to_owned());
+            }
+        }
+    }
+
+    pub fn remove(&mut self, name: &str) -> Option<Arc<Server>> {
+        // Otherwise a later server with the same name would be open to these keys at once.
+        for servers in self.keys.values_mut().filter_map(|key| key.servers.as_mut()) {
+            servers.remove(name);
+        }
+        self.servers.remove(name)
+    }
+
+    /// Takes over the logins of servers that are the same in both. Refresh tokens change with every use, so those in a
+    /// backup are likely spent.
+    pub fn keep_logins_of(&mut self, current: &Self) {
+        for server in self.servers.values_mut() {
+            let same = current.servers.values().find(|other| other.has_same_target(&server.spec));
+            if let Some(same) = same.filter(|same| same.live.credentials.load().is_some()) {
+                *server = Arc::new(Server { spec: server.spec.clone(), live: Arc::clone(&same.live) });
+            }
+        }
+    }
+
     fn snapshot(&self) -> Snapshot {
         let servers = self.servers.values().map(|server| SavedServer {
             spec: server.spec.clone(),
             credentials: server.live.credentials.load().as_deref().cloned(),
         });
-        Snapshot { key: self.key.clone(), servers: servers.collect() }
+        Snapshot { keys: self.keys.clone(), key: None, notify: self.notify.clone(), servers: servers.collect() }
     }
 }
 
@@ -47,6 +91,10 @@ impl From<Snapshot> for Registry {
             server.live.credentials.store(saved.credentials.map(Arc::new));
             (server.spec.name.clone(), Arc::new(server))
         });
-        Self { key: snapshot.key, servers: servers.collect() }
+        let mut keys = snapshot.keys;
+        if let Some(secret) = snapshot.key {
+            keys.insert("default".into(), Key { secret, ..Key::new(None) });
+        }
+        Self { keys, servers: servers.collect(), notify: snapshot.notify }
     }
 }

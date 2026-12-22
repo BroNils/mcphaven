@@ -1,5 +1,5 @@
 """A local MCP server for the tests. It misbehaves in the ways real ones do: a slow start, output that is not UTF-8, noise."""
-import json, os, sys, time
+import http.server, json, os, sys, time, urllib.parse, urllib.request
 
 print("starting", file=sys.stderr, flush=True)
 time.sleep(float(os.environ.get("DELAY", 0)))
@@ -7,6 +7,23 @@ for output in (sys.stdout, sys.stderr):
     output.buffer.write(b"Welcome \xff\n")
     output.flush()
 initialized = 0
+
+
+class Returned(http.server.BaseHTTPRequestHandler):
+    path = []
+
+    def do_GET(self):
+        if self.path.startswith("/callback"):
+            Returned.path.append(self.path)
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html")
+        self.end_headers()
+        self.wfile.write(b"<title>Done</title>You can close this window")
+
+    def log_message(self, *args):
+        pass
+
+
 held = []
 
 
@@ -26,7 +43,7 @@ for line in sys.stdin:
         send({"id": number, "result": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
                                        "serverInfo": {"name": "stdio_server", "version": "1.0"}}})
     elif method == "tools/list":
-        names = ["close", "echo", "env", "hold", "pid", "quit", "release", "slow"]
+        names = ["close", "echo", "env", "hold", "login", "pid", "quit", "release", "slow"]
         send({"id": number, "result": {"tools": [{"name": name, "inputSchema": {"type": "object"}} for name in names]}})
     elif "error" in message:
         answer(number, "done")
@@ -38,6 +55,17 @@ for line in sys.stdin:
             sys.exit(1)
         elif name == "close":
             os.close(1)
+        elif name == "login":
+            # What programs with a login of their own do: open a page, and wait on localhost for the browser to return.
+            # Browsers also open connections that they do not use, and those must not hold up the real one.
+            waiting = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Returned)
+            waiting.timeout = 0.05
+            back = f"http://localhost:{waiting.server_port}/callback"
+            page = params["arguments"]["page"] + "?" + urllib.parse.urlencode({"redirect_uri": back})
+            urllib.request.urlopen(os.environ["MCPHAVEN_OPEN"], page.encode()).close()
+            while not Returned.path:
+                waiting.handle_request()
+            answer(number, Returned.path.pop())
         elif name == "hold":
             held.append(number)
         elif name == "release":

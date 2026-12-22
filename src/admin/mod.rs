@@ -1,9 +1,13 @@
 //! The dashboard's API.
 
+mod care;
 mod input;
+mod keys;
+mod login;
 mod servers;
 mod session;
 
+pub use input::Draft;
 pub use servers::{check_all, look_after};
 pub use session::Sessions;
 
@@ -13,7 +17,7 @@ use axum::{
     Router,
     extract::DefaultBodyLimit,
     middleware,
-    routing::{get, post, put},
+    routing::{any, get, post, put},
 };
 
 use crate::state::Haven;
@@ -21,7 +25,13 @@ use crate::state::Haven;
 pub fn router(haven: &Arc<Haven>) -> Router<Arc<Haven>> {
     Router::new()
         .route("/state", get(servers::state))
-        .route("/key", post(servers::replace_key))
+        .route("/keys", post(keys::add))
+        .route("/keys/{name}", put(keys::edit).delete(keys::remove))
+        .route("/keys/{name}/replace", post(keys::replace))
+        .route("/notify", put(care::notify_at).delete(care::stop_notifying))
+        .route("/backup", get(care::backup))
+        .route("/restore", post(care::restore))
+        .route("/catalog", get(servers::catalog))
         .route("/read", post(servers::read))
         .route("/servers", post(servers::add))
         .route("/servers/{name}", put(servers::edit).delete(servers::remove))
@@ -29,6 +39,9 @@ pub fn router(haven: &Arc<Haven>) -> Router<Arc<Haven>> {
         .route("/servers/{name}/login", post(servers::login).delete(servers::logout))
         .route("/servers/{name}/log", get(servers::log))
         .route("/servers/{name}/restart", post(servers::restart))
+        .route("/servers/{name}/local", post(login::local).delete(login::done))
+        .route("/browser", any(login::browser))
+        .route("/browser/{path}", any(login::browser))
         .route_layer(middleware::from_fn_with_state(Arc::clone(haven), session::required))
         // Open to everyone, so it reads no more than a password.
         .route("/session", post(session::open).delete(session::close).layer(DefaultBodyLimit::max(4096)))

@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use tokio::time;
 
 use crate::{
-    gateway,
+    gateway, notify,
     registry::{Server, Transport},
     state::Haven,
     util,
@@ -60,6 +60,8 @@ pub async fn run(haven: &Arc<Haven>, server: &Arc<Server>) {
         Ok(ready) => ready,
         Err(error) => Outcome::Failed { reason: format!("{error:#}") },
     };
+    let problem = if let Outcome::Failed { reason } = &outcome { Some(reason.as_str()) } else { None };
+    notify::checked(haven, server, problem);
     server.live.probe.store(Some(Arc::new(Probe { checked_at: util::now(), outcome })));
 }
 

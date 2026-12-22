@@ -111,14 +111,143 @@ async fn only_the_right_key_opens_anything() {
     let foreign = gateway.http.post(&address).header("origin", "https://evil.example").send().await.unwrap();
     assert_eq!(foreign.status(), StatusCode::FORBIDDEN);
 
-    let endpoint = address.strip_suffix("open").unwrap();
-    let listed: Value = gateway.http.get(endpoint).send().await.unwrap().json().await.unwrap();
-    assert_eq!(listed, json!({ "mcpServers": { "open": { "type": "http", "url": address } } }));
-    assert_eq!(get(format!("{}/mcp/wrong/", gateway.url)).await, StatusCode::NOT_FOUND);
-
-    assert_eq!(gateway.post("/api/key", json!({})).await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(gateway.post("/api/keys/default/replace", json!({})).await.status(), StatusCode::NO_CONTENT);
     assert_eq!(get(address).await, StatusCode::NOT_FOUND, "a replaced key stops working at once");
     assert_eq!(get(gateway.address("open").await).await, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_client_can_have_a_key_of_its_own() {
+    let gateway = Gateway::start().await;
+    let backend = listen(|_| Router::new().route("/", any(async || "open"))).await;
+    for name in ["one", "two"] {
+        gateway.add(name, json!({ "kind": "http", "url": format!("http://{backend}/") })).await;
+    }
+    let wanted = json!({ "name": "Cloud", "servers": ["one"] });
+    assert_eq!(gateway.post("/api/keys", wanted.clone()).await.status(), StatusCode::CREATED);
+    assert_eq!(gateway.post("/api/keys", wanted).await.status(), StatusCode::UNPROCESSABLE_ENTITY, "the name is taken");
+    let cloud = gateway.key("cloud").await;
+    let get = async |path: &str, key: &str| {
+        let answer = gateway.http.get(format!("{}/mcp{path}", gateway.url)).bearer_auth(key).send().await.unwrap();
+        (answer.status(), answer.text().await.unwrap())
+    };
+    assert_eq!(get("/one", &cloud).await.0, StatusCode::OK);
+    assert_eq!(get("/two", &cloud).await.0, StatusCode::NOT_FOUND, "this key is not for that server");
+    assert_eq!(get("/two", &gateway.key("default").await).await.0, StatusCode::OK);
+    assert_eq!(get("/one", "wrong").await.0, StatusCode::NOT_FOUND);
+
+    // The list says how to use the key without putting it into an address.
+    let expected = json!({ "mcpServers": { "one": {
+        "type": "http", "url": format!("{}/mcp/one", gateway.url), "headers": { "Authorization": format!("Bearer {cloud}") },
+    } } });
+    assert_eq!(serde_json::from_str::<Value>(&get("", &cloud).await.1).unwrap(), expected);
+    let in_address = gateway.http.get(format!("{}/mcp/{cloud}/", gateway.url)).send().await.unwrap();
+    assert_eq!(in_address.json::<Value>().await.unwrap(), expected);
+
+    // A key follows the server it is for, and does not open another one that gets its name later.
+    gateway.put("/api/servers/one", json!({ "name": "first" })).await;
+    assert_eq!(get("/first", &cloud).await.0, StatusCode::OK);
+    gateway.http.delete(format!("{}/api/servers/first", gateway.url)).send().await.unwrap();
+    gateway.add("first", json!({ "kind": "http", "url": format!("http://{backend}/") })).await;
+    assert_eq!(get("/first", &cloud).await.0, StatusCode::NOT_FOUND);
+
+    gateway.http.delete(format!("{}/api/keys/cloud", gateway.url)).send().await.unwrap();
+    assert_eq!(get("", &cloud).await.0, StatusCode::NOT_FOUND);
+    assert_eq!(get("", &gateway.key("default").await).await.0, StatusCode::OK);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn hidden_tools_are_neither_listed_nor_called() {
+    let gateway = Gateway::start().await;
+    let backend = listen(|_| {
+        let events = async |Json(message): Json<Value>| {
+            let list =
+                json!({ "jsonrpc": "2.0", "id": message["id"], "result": { "tools": [{ "name": "a" }, { "name": "b" }] } });
+            ([("content-type", "text/event-stream")], format!("event: message\ndata: {list}\n\n"))
+        };
+        let plain = async |Json(message): Json<Value>| {
+            Json(json!({ "jsonrpc": "2.0", "id": message["id"], "result": { "tools": [{ "name": "a" }, { "name": "b" }] } }))
+        };
+        Router::new().route("/events", any(events)).route("/plain", any(plain))
+    })
+    .await;
+    for name in ["events", "plain"] {
+        gateway.add(name, json!({ "kind": "http", "url": format!("http://{backend}/{name}") })).await;
+        gateway.put(&format!("/api/servers/{name}"), json!({ "hidden_tools": ["b"] })).await;
+        let address = gateway.address(name).await;
+        let ask = async |message: Value| gateway.http.post(&address).json(&message).send().await.unwrap().text().await.unwrap();
+        let list = ask(json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" })).await;
+        assert!(list.contains(r#""name":"a""#) && !list.contains(r#""name":"b""#), "{list}");
+        let refused = ask(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "b" } })).await;
+        assert!(refused.contains("Unknown tool: b"), "{refused}");
+        let probe = &gateway.checked(name).await["probe"]["tools"];
+        assert_eq!(probe.as_array().unwrap().len(), 2, "the dashboard still shows it, to bring it back");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn trouble_is_reported_and_remembered() {
+    let (gateway, guarded) = (Gateway::start().await, Guarded::start().await);
+    let messages = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let phone = listen(|_| {
+        let messages = Arc::clone(&messages);
+        let receive = async move |Json(message): Json<Value>| messages.lock().unwrap().push(message["text"].to_string());
+        Router::new().route("/secret-topic", any(receive)).route("/broken", any(async || StatusCode::NOT_FOUND))
+    })
+    .await;
+    let broken = gateway.put("/api/notify", json!({ "url": format!("http://{phone}/broken") })).await;
+    assert_eq!(broken.status(), StatusCode::BAD_GATEWAY);
+    assert_eq!(gateway.state().await["notify"], Value::Null, "an address that does not work is not saved");
+    let saved = gateway.put("/api/notify", json!({ "url": format!("http://{phone}/secret-topic") })).await;
+    assert_eq!(saved.status(), StatusCode::NO_CONTENT);
+    assert!(!gateway.state().await.to_string().contains("secret-topic"));
+
+    gateway.add("team", json!({ "kind": "http", "url": guarded.url })).await;
+    gateway.checked("team").await;
+    gateway.log_in("team").await;
+    assert_eq!(messages.lock().unwrap().len(), 1, "a server that was never logged in is no news");
+    guarded.state.end_login();
+    for _ in 0..3 {
+        gateway.http.post(gateway.address("team").await).json(&echo("x")).send().await.unwrap();
+    }
+    time::sleep(Duration::from_millis(200)).await;
+    let messages = messages.lock().unwrap().clone();
+    assert_eq!(messages.len(), 2, "{messages:?}");
+    assert!(messages[1].contains("“team” needs a new login") && messages[1].contains("#/server/team"));
+
+    let failures = gateway.server("team").await["failures"].clone();
+    assert_eq!(failures.as_array().unwrap().len(), 3);
+    assert_eq!((&failures[0]["key"], &failures[0]["reason"]), (&json!("default"), &json!("needs a login")));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_backup_brings_everything_back() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let (gateway, guarded) = (Gateway::start().await, Guarded::start().await);
+    gateway.add("team", json!({ "kind": "http", "url": guarded.url })).await;
+    gateway.log_in("team").await;
+    let backup = gateway.http.get(format!("{}/api/backup", gateway.url)).send().await.unwrap();
+    assert!(backup.headers()["content-disposition"].to_str().unwrap().contains(".bin"));
+    let backup = STANDARD.encode(backup.bytes().await.unwrap());
+    let key = gateway.key("default").await;
+
+    // The refresh token in the backup is spent by now. The gateway has to keep the one it holds.
+    guarded.state.expire();
+    let ask = async |gateway: &Gateway| {
+        gateway.http.post(gateway.address("team").await).json(&echo("x")).send().await.unwrap().status()
+    };
+    assert_eq!(ask(&gateway).await, StatusCode::OK);
+    gateway.post("/api/keys/default/replace", json!({})).await;
+    gateway.add("mistake", json!({ "kind": "http", "url": "http://127.0.0.1:9/" })).await;
+    assert_eq!(gateway.post("/api/restore", json!({ "file": backup })).await.status(), StatusCode::NO_CONTENT);
+    assert_eq!(gateway.state().await["servers"].as_array().unwrap().len(), 1);
+    assert_eq!(gateway.key("default").await, key);
+    guarded.state.expire();
+    assert_eq!(ask(&gateway).await, StatusCode::OK);
+
+    let wrong = gateway.post("/api/restore", json!({ "file": backup, "secret": "another secret" })).await;
+    assert_eq!(wrong.status(), StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(gateway.key("default").await, key);
 }
 
 #[tokio::test(flavor = "multi_thread")]

@@ -1,6 +1,6 @@
 [package]
 name = "mcphaven"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
 rust-version = "1.98"
 description = "One self-hosted address for all your MCP servers: it holds the logins, you point every client at it."
@@ -31,6 +31,7 @@ serde_json = "1.0.157"
 sha2 = "0.11.3"
 shlex = "2"
 subtle = "2.6.1"
+tempfile = "3"
 thiserror = "2.0.21"
 tokio = { version = "1.55.0", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
@@ -40,7 +41,6 @@ url = { version = "2.5.9", features = ["serde"] }
 [dev-dependencies]
 rmcp = { version = "3.17.0", features = ["client", "transport-streamable-http-client-reqwest"] }
 reqwest = { version = "0.13.5", default-features = false, features = ["cookies"] }
-tempfile = "3"
 
 [lints.rust]
 unsafe_code = "forbid"

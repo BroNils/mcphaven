@@ -3,6 +3,7 @@
 
 use std::{
     collections::HashSet,
+    env,
     net::SocketAddr,
     sync::{
         Arc, Mutex,
@@ -19,7 +20,8 @@ use axum::{
     routing::{get, post},
 };
 use mcphaven::{
-    config::{RunnerConfig, ServeConfig},
+    browser,
+    config::{BrowserConfig, RunnerConfig, ServeConfig},
     runner, serve,
     state::Haven,
 };
@@ -29,6 +31,7 @@ use tokio::{net::TcpListener, time};
 
 pub const PASSWORD: &str = "correct horse battery";
 const RUNNER_TOKEN: &str = "runner-token-runner-token-runner-token";
+const BROWSER_TOKEN: &str = "browser-token-browser-token-browser-token";
 
 pub async fn listen(router: impl FnOnce(SocketAddr) -> Router) -> SocketAddr {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -56,7 +59,16 @@ impl Gateway {
     }
 
     pub async fn open(folder: TempDir, idle: Duration) -> Self {
-        let runner = listen(|listen| runner::router(RunnerConfig { listen, token: RUNNER_TOKEN.into(), idle }).0).await;
+        let programs_dir = folder.path().join("programs");
+        let runner =
+            listen(|listen| runner::router(RunnerConfig { listen, token: RUNNER_TOKEN.into(), idle, programs_dir }).0).await;
+        let browser = match env::var_os("MCPHAVEN_CHROMIUM") {
+            Some(chromium) => {
+                let config = |listen| BrowserConfig { listen, token: BROWSER_TOKEN.into(), chromium: chromium.into() };
+                Some(listen(|listen| browser::router(config(listen))).await)
+            }
+            None => None,
+        };
         let mut haven = None;
         let address = listen(|listen| {
             let config = ServeConfig {
@@ -67,6 +79,9 @@ impl Gateway {
                 password: PASSWORD.into(),
                 runner_url: Some(format!("http://{runner}").parse().unwrap()),
                 runner_token: Some(RUNNER_TOKEN.into()),
+                browser_url: browser.map(|browser| format!("http://{browser}").parse().unwrap()),
+                browser_token: Some(BROWSER_TOKEN.into()),
+                catalog_url: format!("http://{listen}/no-catalog/").parse().unwrap(),
             };
             haven = Some(Haven::open(config).unwrap());
             serve::router(haven.clone().unwrap())
@@ -113,8 +128,15 @@ impl Gateway {
         panic!("{name} was never checked");
     }
 
+    /// For clients that cannot send a header.
     pub async fn address(&self, name: &str) -> String {
-        format!("{}{name}", self.state().await["endpoint"].as_str().unwrap())
+        format!("{}/mcp/{}/{name}", self.url, self.key("default").await)
+    }
+
+    pub async fn key(&self, name: &str) -> String {
+        let state = self.state().await;
+        let key = state["keys"].as_array().unwrap().iter().find(|key| key["name"] == name).unwrap();
+        key["secret"].as_str().unwrap().to_owned()
     }
 
     /// Does what the person's browser does during a login.

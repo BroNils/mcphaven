@@ -1,4 +1,7 @@
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, atomic::AtomicU64},
+};
 
 use serde::{Deserialize, Serialize};
 use url::Url;
@@ -11,8 +14,32 @@ pub struct ServerSpec {
     /// Last segment of the server's address, so it is limited to `a-z`, `0-9` and `-`.
     pub name: String,
     pub enabled: bool,
+    /// Tools the person does not want clients to see.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub hidden_tools: BTreeSet<String>,
     #[serde(flatten)]
     pub transport: Transport,
+}
+
+/// What a client shows to get in. Every client can have its own, so that one can be taken back without the others.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Key {
+    pub secret: String,
+    /// The only servers it opens. All of them, also future ones, when missing.
+    #[serde(default)]
+    pub servers: Option<BTreeSet<String>>,
+    #[serde(skip)]
+    pub last_used: Arc<AtomicU64>,
+}
+
+impl Key {
+    pub fn new(servers: Option<BTreeSet<String>>) -> Self {
+        Self { secret: crate::util::random_token::<24>(), servers, last_used: Arc::default() }
+    }
+
+    pub fn opens(&self, server: &str) -> bool {
+        self.servers.as_ref().is_none_or(|servers| servers.contains(server))
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -35,6 +62,9 @@ pub enum Transport {
         args: Vec<String>,
         #[serde(default)]
         env: BTreeMap<String, String>,
+        /// Name of the folder it keeps its files in. Unlike the server's name it never changes.
+        #[serde(default = "new_home")]
+        home: String,
     },
 }
 
@@ -45,9 +75,20 @@ pub struct OAuthClient {
     pub secret: Option<String>,
 }
 
+pub fn new_home() -> String {
+    // Lowercase hexadecimal: safe in a path, whatever the file system thinks of capitals.
+    format!("{:016x}", u64::from_be_bytes(crate::util::random_bytes()))
+}
+
 #[derive(Serialize, Deserialize)]
 pub(super) struct Snapshot {
-    pub key: String,
+    #[serde(default)]
+    pub keys: BTreeMap<String, Key>,
+    /// The only key there was in version 0.1. Read, never written.
+    #[serde(default, skip_serializing)]
+    pub key: Option<String>,
+    #[serde(default)]
+    pub notify: Option<Url>,
     pub servers: Vec<SavedServer>,
 }
 

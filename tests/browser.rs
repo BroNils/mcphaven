@@ -1,0 +1,103 @@
+//! These need a real Chromium: set `MCPHAVEN_CHROMIUM` to its path. Without it they do nothing.
+
+mod support;
+
+use std::{env, time::Duration};
+
+use axum::{Router, extract::RawQuery, http::StatusCode, response::Html, routing::get};
+use futures_util::{StreamExt, future};
+use serde_json::{Value, json};
+use support::{Gateway, listen};
+use tokio::time;
+
+/// Reads the parts of the screen until one of the given kind satisfies the condition.
+async fn wait_for(answer: &mut reqwest::Response, buffer: &mut Vec<u8>, kind: u8, wanted: impl Fn(&[u8]) -> bool) -> Vec<u8> {
+    let read = async {
+        loop {
+            while buffer.len() >= 5 {
+                let length = u32::from_be_bytes(buffer[1..5].try_into().unwrap()) as usize;
+                if buffer.len() < 5 + length {
+                    break;
+                }
+                let rest = buffer.split_off(5 + length);
+                let part = std::mem::replace(buffer, rest);
+                if part[0] == kind && wanted(&part[5..]) {
+                    return part[5..].to_vec();
+                }
+            }
+            buffer.extend_from_slice(&answer.chunk().await.unwrap().expect("the browser is still there"));
+        }
+    };
+    time::timeout(Duration::from_secs(20), read).await.expect("the browser shows it in time")
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_person_logs_in_to_a_local_server_in_the_built_in_browser() {
+    if env::var_os("MCPHAVEN_CHROMIUM").is_none() {
+        return;
+    }
+    let gateway = Gateway::start().await;
+    // The login opens in a window of its own, as many do, and takes what was typed back to localhost.
+    let start = async |RawQuery(query): RawQuery| {
+        let query = query.unwrap();
+        Html(format!(
+            "<title>Start</title><body style='margin:0'><button style='width:300px;height:200px' \
+             onclick=\"open('/form?{query}', '_blank', 'width=400,height=400')\">Log in</button>"
+        ))
+    };
+    let form = async |RawQuery(query): RawQuery| {
+        let query = query.unwrap();
+        let back = url::form_urlencoded::parse(query.as_bytes()).find(|(name, _)| name == "redirect_uri").unwrap().1.into_owned();
+        Html(format!("<title>Form</title><form action='{back}'><input name='user' autofocus></form>"))
+    };
+    let login = listen(|_| Router::new().route("/start", get(start)).route("/form", get(form))).await;
+    let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/stdio_server.py");
+    gateway.add("local", json!({ "kind": "local", "command": "python3", "args": [script] })).await;
+    gateway.checked("local").await;
+    assert_eq!(gateway.state().await["has_browser"], true);
+
+    // Requests to `localhost` belong to the program, so the login needs a name of its own.
+    let page = format!("http://login.localhost:{}/start", login.port());
+    let message = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+        "params": { "name": "login", "arguments": { "page": page } } });
+    let call =
+        async { gateway.http.post(gateway.address("local").await).json(&message).send().await.unwrap().text().await.unwrap() };
+    let person = async {
+        let page = loop {
+            time::sleep(Duration::from_millis(50)).await;
+            if let Some(page) = gateway.server("local").await["login_page"].as_str() {
+                break page.to_owned();
+            }
+        };
+        let open = gateway.post("/api/browser", json!({ "url": page, "width": 500, "height": 400 })).await;
+        assert_eq!(open.status(), StatusCode::NO_CONTENT, "{}", open.text().await.unwrap());
+        let mut screen = gateway.http.get(format!("{}/api/browser/screen", gateway.url)).send().await.unwrap();
+        let mut buffer = Vec::new();
+        let state = |title: &'static str| move |part: &[u8]| serde_json::from_slice::<Value>(part).unwrap()["title"] == title;
+        wait_for(&mut screen, &mut buffer, b's', state("Start")).await;
+        wait_for(&mut screen, &mut buffer, b'p', |part| part.starts_with(&[0xff, 0xd8])).await;
+
+        let click = |action: &str| json!({ "kind": "mouse", "action": action, "x": 100, "y": 100, "clicks": 1 });
+        gateway.post("/api/browser/input", json!([click("down"), click("up")])).await;
+        wait_for(&mut screen, &mut buffer, b's', state("Form")).await;
+        time::sleep(Duration::from_millis(300)).await;
+        let enter = |down: bool| json!({ "kind": "key", "down": down, "key": "Enter", "code": "Enter", "number": 13 });
+        gateway.post("/api/browser/input", json!([{ "kind": "text", "text": "raka @1" }, enter(true), enter(false)])).await;
+
+        // The dashboard carries the request to localhost over to the program, and the answer back.
+        let request = wait_for(&mut screen, &mut buffer, b'r', |part| String::from_utf8_lossy(part).contains("/callback")).await;
+        let request: Value = serde_json::from_slice(&request).unwrap();
+        let answer =
+            gateway.post("/api/servers/local/local", json!({ "method": request["method"], "url": request["url"] })).await;
+        let answer: Value = answer.json().await.unwrap();
+        let headers: Vec<_> = answer["headers"].as_object().unwrap().iter().collect();
+        let answer = json!({ "kind": "answer", "id": request["id"], "status": 200, "headers": headers, "body": answer["body"] });
+        let taken = gateway.post("/api/browser/input", json!([answer])).await;
+        assert_eq!(taken.status(), StatusCode::NO_CONTENT, "{} {answer}", taken.text().await.unwrap());
+        wait_for(&mut screen, &mut buffer, b's', state("Done")).await;
+        gateway.http.delete(format!("{}/api/browser", gateway.url)).send().await.unwrap();
+        assert!(time::timeout(Duration::from_secs(5), screen.bytes_stream().for_each(async |_| {})).await.is_ok());
+    };
+    let (stream, ()) = future::join(call, person).await;
+    assert!(stream.contains("/callback?user=raka+%401"), "{stream}");
+}

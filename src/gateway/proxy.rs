@@ -1,7 +1,11 @@
-use std::{sync::Arc, time::Instant};
+use std::{
+    sync::{Arc, atomic::Ordering},
+    time::Instant,
+};
 
 use anyhow::Context;
 use axum::{
+    Json,
     body::{self, Body},
     extract::{Path, State},
     http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header},
@@ -10,9 +14,12 @@ use axum::{
 use bytes::Bytes;
 use url::Url;
 
-use super::headers;
+use super::{
+    headers,
+    tools::{self, Verdict},
+};
 use crate::{
-    oauth,
+    notify, oauth,
     registry::{Server, Transport},
     state::Haven,
     util,
@@ -29,31 +36,77 @@ pub async fn handle(
     request_headers: HeaderMap,
     request_body: Body,
 ) -> Response {
-    let server = {
+    serve(&haven, &key, &name, method, &request_headers, request_body).await
+}
+
+/// `/mcp/<server>` with the key in a header. Without that header the last part is the key itself, and asks for the list.
+pub async fn handle_short(
+    State(haven): State<Arc<Haven>>,
+    Path(name): Path<String>,
+    method: Method,
+    request_headers: HeaderMap,
+    request_body: Body,
+) -> Response {
+    match headers::presented_key(&request_headers) {
+        Some(key) => serve(&haven, key, &name, method, &request_headers, request_body).await,
+        None if method == Method::GET => super::list::answer(&haven, &name),
+        None => StatusCode::NOT_FOUND.into_response(),
+    }
+}
+
+async fn serve(
+    haven: &Arc<Haven>,
+    presented: &str,
+    name: &str,
+    method: Method,
+    request_headers: &HeaderMap,
+    request_body: Body,
+) -> Response {
+    let found = {
         let registry = haven.registry();
-        // A wrong key and an unknown name look the same from outside.
-        if !util::same_secret(&key, &registry.key) {
-            return StatusCode::NOT_FOUND.into_response();
-        }
-        registry.servers.get(&name).filter(|server| server.spec.enabled).cloned()
+        registry.key(presented).filter(|(_, key)| key.opens(name)).and_then(|(key_name, key)| {
+            key.last_used.store(util::now(), Ordering::Relaxed);
+            let server = registry.servers.get(name).filter(|server| server.spec.enabled)?;
+            Some((Arc::clone(server), key_name.to_owned()))
+        })
     };
-    let Some(server) = server else { return StatusCode::NOT_FOUND.into_response() };
+    // A wrong key, a key for other servers and an unknown name look the same from outside.
+    let Some((server, key_name)) = found else { return StatusCode::NOT_FOUND.into_response() };
     if !matches!(method, Method::POST | Method::GET | Method::DELETE) {
         return StatusCode::METHOD_NOT_ALLOWED.into_response();
     }
-    if !origin_allowed(&request_headers, &haven.config.public_url) {
+    if !origin_allowed(request_headers, &haven.config.public_url) {
         return StatusCode::FORBIDDEN.into_response();
     }
     // The body is kept so that the request can be repeated once with a renewed token.
     let Ok(request_body) = body::to_bytes(request_body, LARGEST_REQUEST).await else {
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
+    let mut request_headers = headers::from_client(request_headers);
+    let verdict = tools::judge(&server, &request_body);
+    if let Verdict::Refuse(answer) = verdict {
+        return Json(answer).into_response();
+    }
+    let filters = matches!(verdict, Verdict::Filter);
+    if filters {
+        // Compressed answers could not be read.
+        request_headers.remove(header::ACCEPT_ENCODING);
+    }
 
     let started = Instant::now();
-    let answer = forward(&haven, &server, method, headers::from_client(&request_headers), request_body).await;
-    let succeeded =
-        answer.as_ref().is_ok_and(|answer| !answer.status().is_server_error() && answer.status() != StatusCode::UNAUTHORIZED);
-    server.live.stats.record(started.elapsed(), succeeded);
+    let answer = forward(haven, &server, method, request_headers, request_body).await;
+    let elapsed = started.elapsed();
+    let problem = match &answer {
+        Ok(answer) if answer.status() == StatusCode::UNAUTHORIZED => Some("needs a login".to_owned()),
+        Ok(answer) if answer.status().is_server_error() => Some(format!("the server answered {}", answer.status())),
+        Ok(_) => None,
+        Err(error) => Some(format!("{error:#}")),
+    };
+    server.live.stats.record(elapsed, problem.is_none());
+    if let Some(problem) = problem {
+        tracing::warn!(server = name, "{problem}");
+        server.live.failures.record(&key_name, problem, elapsed);
+    }
 
     match answer {
         Ok(answer) if answer.status() == StatusCode::UNAUTHORIZED => {
@@ -61,11 +114,8 @@ pub async fn handle(
             let text = format!("mcphaven: “{name}” needs a login. Open {} and connect it.\n", haven.config.public_url);
             (StatusCode::BAD_GATEWAY, text).into_response()
         }
-        Ok(answer) => relay(answer),
-        Err(error) => {
-            tracing::warn!(server = name, "{error:#}");
-            (StatusCode::BAD_GATEWAY, format!("mcphaven: “{name}” cannot be reached.\n")).into_response()
-        }
+        Ok(answer) => relay(answer, filters.then_some(&server)),
+        Err(_) => (StatusCode::BAD_GATEWAY, format!("mcphaven: “{name}” cannot be reached.\n")).into_response(),
     }
 }
 
@@ -121,7 +171,11 @@ pub async fn forward(
         match oauth::renew(haven, server, &rejected).await {
             Ok(renewed) => {
                 let answer = send(Some(renewed.header())).await.map_err(|error| explain(&error))?;
-                server.live.set_needs_login(answer.status() == StatusCode::UNAUTHORIZED);
+                if answer.status() == StatusCode::UNAUTHORIZED {
+                    notify::login_ended(haven, server);
+                } else {
+                    server.live.set_needs_login(false);
+                }
                 return Ok(answer);
             }
             // The login server is out of reach, which says nothing about the login.
@@ -129,7 +183,7 @@ pub async fn forward(
             Err(_) => {}
         }
     }
-    server.live.set_needs_login(true);
+    notify::login_ended(haven, server);
     Ok(answer)
 }
 
@@ -148,12 +202,21 @@ fn explain(error: &reqwest::Error) -> anyhow::Error {
     anyhow::anyhow!("{step} {host}: {cause}")
 }
 
-fn relay(answer: reqwest::Response) -> Response {
+/// Passes an answer on, without the tools that are hidden at the given server.
+fn relay(answer: reqwest::Response, filtered: Option<&Arc<Server>>) -> Response {
     let mut response = Response::new(Body::empty());
     *response.status_mut() = answer.status();
     *response.headers_mut() = headers::from_server(answer.headers());
     response.headers_mut().insert(ACCEL_BUFFERING, HeaderValue::from_static("no"));
-    *response.body_mut() = Body::from_stream(answer.bytes_stream());
+    *response.body_mut() = match filtered {
+        Some(server) => {
+            response.headers_mut().remove(header::CONTENT_LENGTH);
+            let kind = answer.headers().get(header::CONTENT_TYPE).and_then(|kind| kind.to_str().ok());
+            let is_stream = kind.is_some_and(|kind| kind.starts_with("text/event-stream"));
+            Body::from_stream(tools::filter(server, answer, is_stream))
+        }
+        None => Body::from_stream(answer.bytes_stream()),
+    };
     response
 }
 

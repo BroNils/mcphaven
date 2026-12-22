@@ -4,10 +4,13 @@
 //! run; the runner never learns about logins or other servers' addresses.
 
 mod client;
+mod home;
+mod login;
 mod process;
 mod program;
 
-pub use client::{Definition, Programs, RunnerClient};
+pub use client::{Definition, LocalAnswer, LocalRequest, Programs, RunnerClient};
+pub use login::open;
 
 use std::{collections::BTreeMap, convert::Infallible, sync::Arc, time::Duration};
 
@@ -22,13 +25,14 @@ use axum::{
         IntoResponse, Response, Sse,
         sse::{Event, KeepAlive},
     },
-    routing::{get, post, put},
+    routing::{delete, get, post, put},
 };
 use futures_util::{StreamExt, future, stream};
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::Mutex, time};
 
 use crate::{config::RunnerConfig, gateway::LARGEST_REQUEST, serve, util};
+use home::Homes;
 use process::{Call, Process};
 use program::Program;
 
@@ -37,6 +41,7 @@ const HANDSHAKE_FREE: &str = "2026-07-28";
 
 struct Runner {
     config: RunnerConfig,
+    homes: Homes,
     programs: ArcSwap<BTreeMap<String, Arc<Program>>>,
     /// Held while the list of programs changes.
     change: Mutex<()>,
@@ -53,14 +58,20 @@ pub async fn run(config: RunnerConfig) -> anyhow::Result<()> {
 
 /// The runner's HTTP interface, and a future that stops every program.
 pub fn router(config: RunnerConfig) -> (Router, impl Future<Output = ()>) {
-    let runner = Arc::new(Runner { config, programs: ArcSwap::default(), change: Mutex::default() });
+    let homes = Homes::new(config.programs_dir.clone());
+    let runner = Arc::new(Runner { config, homes, programs: ArcSwap::default(), change: Mutex::default() });
     tokio::spawn(stop_idle(Arc::downgrade(&runner)));
     let router = Router::new()
         .route("/programs", put(replace))
         .route("/programs/{name}/log", get(log))
         .route("/programs/{name}/restart", post(restart))
+        .route("/programs/{name}/login", delete(forget_login))
+        .route("/programs/{name}/local", post(local).layer(DefaultBodyLimit::max(LARGEST_REQUEST)))
+        .route("/homes/{home}", delete(remove_home))
+        .route("/logins", get(logins))
         .route("/mcp/{name}", post(handle).layer(DefaultBodyLimit::max(LARGEST_REQUEST)))
         .layer(middleware::from_fn_with_state(Arc::clone(&runner), authorize))
+        .route("/open/{token}", post(open_page))
         .route("/healthz", get(async || "ok"))
         .with_state(Arc::clone(&runner));
     let stop = async move {
@@ -105,13 +116,49 @@ async fn restart(State(runner): State<Arc<Runner>>, Path(name): Path<String>) ->
     Ok(StatusCode::NO_CONTENT)
 }
 
+async fn logins(State(runner): State<Arc<Runner>>) -> Json<BTreeMap<String, String>> {
+    let programs = runner.programs.load();
+    Json(programs.iter().filter_map(|(name, program)| Some((name.clone(), program.login()?.into()))).collect())
+}
+
+async fn forget_login(State(runner): State<Arc<Runner>>, Path(name): Path<String>) -> Result<StatusCode, StatusCode> {
+    runner.program(&name)?.set_login(None);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// A program asks for a page to be opened. What it sends is shown to the person, never fetched.
+async fn open_page(State(runner): State<Arc<Runner>>, Path(token): Path<String>, page: String) -> StatusCode {
+    let programs = runner.programs.load();
+    let program = programs.values().find(|program| util::same_secret(&token, &program.open_token));
+    let (Some(program), Some(page)) = (program, login::page(&page)) else { return StatusCode::NOT_FOUND };
+    program.set_login(Some(page));
+    StatusCode::NO_CONTENT
+}
+
+async fn local(State(runner): State<Arc<Runner>>, Path(name): Path<String>, Json(request): Json<LocalRequest>) -> Response {
+    if let Err(status) = runner.program(&name) {
+        return status.into_response();
+    }
+    match login::request(request, runner.config.listen.port()).await {
+        Ok(answer) => Json(answer).into_response(),
+        Err(error) => (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
+    }
+}
+
+async fn remove_home(State(runner): State<Arc<Runner>>, Path(home): Path<String>) -> Response {
+    match runner.homes.remove(&home).await {
+        Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(error) => (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
+    }
+}
+
 /// One MCP message from a client. Many clients share one process; `Process` keeps their messages apart.
 async fn handle(State(runner): State<Arc<Runner>>, Path(name): Path<String>, headers: HeaderMap, body: Bytes) -> Response {
     let Ok(program) = runner.program(&name) else { return StatusCode::NOT_FOUND.into_response() };
     let Ok(Value::Object(message)) = serde_json::from_slice(&body) else {
         return (StatusCode::BAD_REQUEST, "expected one JSON-RPC message").into_response();
     };
-    let process = match program.process().await {
+    let process = match program.process(&runner).await {
         Ok(process) => process,
         Err(error) => return (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),
     };

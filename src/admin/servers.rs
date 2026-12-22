@@ -1,8 +1,12 @@
-use std::{collections::BTreeMap, sync::Arc, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::Arc,
+    time::Duration,
+};
 
 use axum::{
     Json,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::StatusCode,
 };
 use futures_util::future;
@@ -10,13 +14,17 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{task::JoinHandle, time};
 
-use super::input::{self, Draft};
+use super::{
+    input::{self, Draft},
+    keys::{self, KeyView},
+};
 use crate::{
+    catalog,
     error::ApiError,
-    gateway::Summary,
+    gateway::{Failure, Summary},
     oauth,
     probe::{self, Probe},
-    registry::{OAuthClient, Registry, Server, ServerSpec, Transport, slug},
+    registry::{OAuthClient, Registry, Server, ServerSpec, Transport, new_home, slug},
     runner::{Definition, Programs},
     state::Haven,
     util,
@@ -24,6 +32,8 @@ use crate::{
 
 /// Seconds until a server that did not work is checked again.
 const SECOND_LOOK: u64 = 5 * 60;
+/// Seconds between two looks at a server that works, so that trouble is noticed before someone needs it.
+const ROUND: u64 = 30 * 60;
 
 type Shared = State<Arc<Haven>>;
 type Answer<T = StatusCode> = Result<T, ApiError>;
@@ -34,6 +44,10 @@ pub struct StateView {
     endpoint: String,
     /// `None` when the gateway was set up without a runner.
     runner_online: Option<bool>,
+    has_browser: bool,
+    keys: Vec<KeyView>,
+    /// Which service gets messages about trouble. The rest of the address is a secret.
+    notify: Option<String>,
     servers: Vec<ServerView>,
 }
 
@@ -45,19 +59,31 @@ struct ServerView {
     needs_login: bool,
     logged_in: bool,
     probe: Option<Arc<Probe>>,
+    hidden_tools: BTreeSet<String>,
+    /// The page on which a local server wants the person to log in.
+    login_page: Option<String>,
     stats: Summary,
+    failures: Vec<Failure>,
 }
 
 pub async fn state(State(haven): Shared) -> Json<StateView> {
+    let logins = match &haven.runner {
+        // It is asked every few seconds, so there is no need to say that it does not answer.
+        Some(runner) if haven.runner_online() => runner.logins().await.unwrap_or_default(),
+        _ => BTreeMap::new(),
+    };
     let registry = haven.registry();
     Json(StateView {
         endpoint: haven.endpoint().into(),
         runner_online: haven.runner.as_ref().map(|_| haven.runner_online()),
-        servers: registry.servers.values().map(|server| view(server)).collect(),
+        has_browser: haven.browser.is_some(),
+        keys: registry.keys.iter().map(keys::view).collect(),
+        notify: registry.notify.as_ref().and_then(|target| target.host_str().map(str::to_owned)),
+        servers: registry.servers.values().map(|server| view(server, logins.get(&server.spec.name).cloned())).collect(),
     })
 }
 
-fn view(server: &Server) -> ServerView {
+fn view(server: &Server, login_page: Option<String>) -> ServerView {
     ServerView {
         name: server.spec.name.clone(),
         enabled: server.spec.enabled,
@@ -65,7 +91,10 @@ fn view(server: &Server) -> ServerView {
         needs_login: server.live.needs_login(),
         logged_in: server.live.credentials.load().is_some(),
         probe: server.live.probe.load_full(),
+        hidden_tools: server.spec.hidden_tools.clone(),
+        login_page,
         stats: server.live.stats.summary(),
+        failures: server.live.failures.latest(),
     }
 }
 
@@ -76,20 +105,10 @@ fn without_secrets(transport: &Transport) -> Value {
         Transport::Http { url, headers, client } => {
             json!({ "kind": "http", "url": url, "headers": names(headers), "client_id": client.as_ref().map(|client| &client.id) })
         }
-        Transport::Local { command, args, env } => {
+        Transport::Local { command, args, env, .. } => {
             json!({ "kind": "local", "command": command, "args": args, "env": names(env) })
         }
     }
-}
-
-/// Makes the old address useless, for when it got into the wrong hands.
-pub async fn replace_key(State(haven): Shared) -> Answer {
-    haven
-        .update(|registry| {
-            registry.key = util::random_token::<24>();
-            Ok(StatusCode::NO_CONTENT)
-        })
-        .await
 }
 
 #[derive(Deserialize)]
@@ -100,6 +119,16 @@ pub struct Pasted {
 /// Turns whatever a server's documentation offers for copying into servers that can be added.
 pub async fn read(Json(pasted): Json<Pasted>) -> Answer<Json<Vec<Draft>>> {
     input::read(&pasted.text).map(Json).map_err(ApiError::Invalid)
+}
+
+#[derive(Deserialize)]
+pub struct Search {
+    q: String,
+}
+
+pub async fn catalog(State(haven): Shared, Query(search): Query<Search>) -> Answer<Json<Vec<catalog::Entry>>> {
+    let found = catalog::search(&haven, &search.q).await;
+    found.map(Json).map_err(|error| ApiError::Upstream(format!("The catalog does not answer: {error:#}.")))
 }
 
 pub async fn add(State(haven): Shared, Json(drafts): Json<Vec<Draft>>) -> Answer {
@@ -115,7 +144,8 @@ pub async fn add(State(haven): Shared, Json(drafts): Json<Vec<Draft>>) -> Answer
                     ));
                 }
                 check_headers(&draft.transport)?;
-                registry.put(ServerSpec { name: name.clone(), enabled: true, transport: draft.transport });
+                let hidden_tools = BTreeSet::new();
+                registry.put(ServerSpec { name: name.clone(), enabled: true, hidden_tools, transport: draft.transport });
                 names.push(name);
             }
             Ok(names)
@@ -152,6 +182,7 @@ fn check_headers(transport: &Transport) -> Answer<()> {
 pub struct Edit {
     name: Option<String>,
     enabled: Option<bool>,
+    hidden_tools: Option<BTreeSet<String>>,
     transport: Option<TransportEdit>,
 }
 
@@ -171,14 +202,14 @@ pub async fn edit(State(haven): Shared, Path(name): Path<String>, Json(edit): Js
             let old = registry.servers.get(&name).cloned().ok_or_else(|| ApiError::UnknownServer(name.clone()))?;
             let mut spec = old.spec.clone();
             spec.enabled = edit.enabled.unwrap_or(spec.enabled);
+            spec.hidden_tools = edit.hidden_tools.unwrap_or(spec.hidden_tools);
             if let Some(transport) = edit.transport {
                 spec.transport = apply(transport, &old.spec.transport);
                 check_headers(&spec.transport)?;
             }
             if let Some(wanted) = edit.name.filter(|wanted| slug(wanted) != name) {
                 spec.name = free_name(registry, &wanted)?;
-                registry.servers.remove(&name);
-                registry.servers.insert(spec.name.clone(), old);
+                registry.rename(&name, &spec.name);
             }
             let name = spec.name.clone();
             registry.put(spec);
@@ -211,20 +242,23 @@ fn apply(edit: TransportEdit, old: &Transport) -> Transport {
             Transport::Http { url, headers: merge(headers, old_headers), client }
         }
         TransportEdit::Local { command, args, env } => {
-            let old_env = match old {
-                Transport::Local { env, .. } => Some(env),
-                Transport::Http { .. } => None,
+            let (old_env, home) = match old {
+                Transport::Local { env, home, .. } => (Some(env), home.clone()),
+                Transport::Http { .. } => (None, new_home()),
             };
-            Transport::Local { command, args, env: merge(env, old_env) }
+            Transport::Local { command, args, env: merge(env, old_env), home }
         }
     }
 }
 
 pub async fn remove(State(haven): Shared, Path(name): Path<String>) -> Answer {
-    haven
-        .update(|registry| registry.servers.remove(&name).map(drop).ok_or_else(|| ApiError::UnknownServer(name.clone())))
-        .await?;
-    after_change(haven, Vec::new()).await;
+    let removed = haven.update(|registry| registry.remove(&name).ok_or_else(|| ApiError::UnknownServer(name.clone()))).await?;
+    after_change(Arc::clone(&haven), Vec::new()).await;
+    if let (Some(runner), Transport::Local { home, .. }) = (&haven.runner, &removed.spec.transport)
+        && let Err(error) = runner.remove_home(home).await
+    {
+        tracing::warn!("the files of “{name}” are left behind: {error:#}");
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -276,7 +310,7 @@ async fn after_change(haven: Arc<Haven>, names: Vec<String>) {
     check_later(&haven, servers);
 }
 
-fn check_later(haven: &Arc<Haven>, servers: Vec<Arc<Server>>) -> JoinHandle<()> {
+pub fn check_later(haven: &Arc<Haven>, servers: Vec<Arc<Server>>) -> JoinHandle<()> {
     let haven = Arc::clone(haven);
     tokio::spawn(async move {
         future::join_all(servers.iter().map(|server| probe::run(&haven, server))).await;
@@ -290,7 +324,8 @@ pub async fn check_all(haven: Arc<Haven>) {
 }
 
 /// Keeps the runner informed, because it forgets everything when it restarts and hearing the same thing twice changes
-/// nothing. Also looks again at servers that did not work: the network or the runner may just have been late.
+/// nothing. Also looks at the servers from time to time, and sooner at those that did not work: the network or the runner
+/// may just have been late.
 pub async fn look_after(haven: Arc<Haven>) {
     let mut turns = time::interval(Duration::from_secs(15));
     let mut second_look: Option<JoinHandle<()>> = None;
@@ -301,11 +336,13 @@ pub async fn look_after(haven: Arc<Haven>) {
             continue;
         }
         let again = |server: &&Arc<Server>| {
-            let failed = server.live.probe.load().as_ref().is_some_and(|probe| {
-                let is_due = probe.checked_at + SECOND_LOOK <= util::now();
-                probe.has_failed() && (is_due || runner_is_back && matches!(server.spec.transport, Transport::Local { .. }))
+            let is_local = matches!(server.spec.transport, Transport::Local { .. });
+            let is_due = server.live.probe.load().as_ref().is_some_and(|probe| {
+                let age = util::now().saturating_sub(probe.checked_at);
+                // Looking at a local server starts it, so one that works is left alone.
+                if probe.has_failed() { age >= SECOND_LOOK || runner_is_back && is_local } else { age >= ROUND && !is_local }
             });
-            failed && server.spec.enabled && !server.live.needs_login()
+            is_due && server.spec.enabled && !server.live.needs_login()
         };
         let servers = haven.registry().servers.values().filter(again).cloned().collect();
         second_look = Some(check_later(&haven, servers));
@@ -318,8 +355,9 @@ async fn sync_runner(haven: &Haven) -> bool {
     let registry = haven.registry_owned();
     let programs =
         registry.servers.values().filter(|server| server.spec.enabled).filter_map(|server| match &server.spec.transport {
-            Transport::Local { command, args, env } => {
-                let definition = Definition { command: command.clone(), args: args.clone(), env: env.clone() };
+            Transport::Local { command, args, env, home } => {
+                let definition =
+                    Definition { command: command.clone(), args: args.clone(), env: env.clone(), home: home.clone() };
                 Some((server.spec.name.clone(), definition))
             }
             Transport::Http { .. } => None,

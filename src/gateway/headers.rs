@@ -1,5 +1,11 @@
 use axum::http::{HeaderMap, HeaderName, HeaderValue, header};
 
+/// The key a client sent along, if it did.
+pub fn presented_key(headers: &HeaderMap) -> Option<&str> {
+    let (scheme, key) = headers.get(header::AUTHORIZATION)?.to_str().ok()?.split_once(' ')?;
+    scheme.eq_ignore_ascii_case("bearer").then(|| key.trim())
+}
+
 /// Request headers that are part of MCP or of plain content negotiation. Anything else, such as cookies and
 /// addresses added by proxies, stays here.
 pub fn from_client(headers: &HeaderMap) -> HeaderMap {

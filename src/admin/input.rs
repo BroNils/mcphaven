@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use url::Url;
 
-use crate::registry::{Transport, slug};
+use crate::registry::{Transport, new_home, slug};
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Draft {
@@ -153,7 +153,7 @@ fn local(mut words: Vec<String>, env: BTreeMap<String, String>) -> Option<Transp
     if command == "npx" && !words.iter().any(|word| word == "-y" || word == "--yes") {
         words.insert(0, "-y".into());
     }
-    Some(Transport::Local { command, args: words, env })
+    Some(Transport::Local { command, args: words, env, home: new_home() })
 }
 
 fn suggest_name(transport: &Transport) -> String {
@@ -186,7 +186,19 @@ mod tests {
 
     fn program(words: &[&str], env: &[(&str, &str)]) -> Transport {
         let env = env.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect();
-        Transport::Local { command: words[0].into(), args: words[1..].iter().map(|word| (*word).to_owned()).collect(), env }
+        let args = words[1..].iter().map(|word| (*word).to_owned()).collect();
+        Transport::Local { command: words[0].into(), args, env, home: String::new() }
+    }
+
+    /// Folder names are random, so they are left out of the comparison.
+    fn read(text: &str) -> Result<Vec<Draft>, String> {
+        let mut drafts = super::read(text)?;
+        for draft in &mut drafts {
+            if let Transport::Local { home, .. } = &mut draft.transport {
+                assert!(!std::mem::take(home).is_empty());
+            }
+        }
+        Ok(drafts)
     }
 
     #[track_caller]

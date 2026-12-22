@@ -20,7 +20,7 @@ use tokio::{
     time,
 };
 
-use super::{Definition, program::Log};
+use super::{Definition, home::Home, login, program::Program};
 use crate::util;
 
 const PROTOCOL: &str = "2025-11-25";
@@ -55,8 +55,8 @@ struct Waiting {
 }
 
 impl Process {
-    pub async fn start(definition: &Definition, log: Arc<Log>) -> anyhow::Result<Self> {
-        let mut child = command(definition).spawn().map_err(|error| match error.kind() {
+    pub async fn start(definition: &Definition, home: &Home, open: &str, program: &Arc<Program>) -> anyhow::Result<Self> {
+        let mut child = command(definition, home, open).spawn().map_err(|error| match error.kind() {
             io::ErrorKind::NotFound => anyhow::anyhow!("the runner has no program named “{}”", definition.command),
             _ => anyhow::anyhow!("cannot start “{}”: {error}", definition.command),
         })?;
@@ -64,8 +64,8 @@ impl Process {
         let stdout = child.stdout.take().context("no stdout")?;
         let stderr = child.stderr.take().context("no stderr")?;
         tokio::spawn({
-            let log = Arc::clone(&log);
-            async move { each_line(stderr, |line| log.push(&String::from_utf8_lossy(line))).await }
+            let program = Arc::clone(program);
+            async move { each_line(stderr, |line| program.wrote(&String::from_utf8_lossy(line))).await }
         });
 
         let (input, lines) = mpsc::unbounded_channel();
@@ -86,7 +86,7 @@ impl Process {
             Ok(Ok(greeting)) => process.greeting = greeting,
             Ok(Err(error)) => {
                 process.stop().await;
-                let last = log.lines().pop().map(|line| format!(" Its last words: {line}")).unwrap_or_default();
+                let last = program.log.lines().pop().map(|line| format!(" Its last words: {line}")).unwrap_or_default();
                 return Err(error.context(format!("“{}” did not start.{last}", definition.command)));
             }
             Err(_) => {
@@ -244,18 +244,22 @@ impl Drop for Call {
     }
 }
 
-fn command(definition: &Definition) -> Command {
+fn command(definition: &Definition, home: &Home, open: &str) -> Command {
     let mut command = Command::new(&definition.command);
-    // The runner's token is none of the program's business. This is tidiness and not a wall: programs run as the same
-    // user. With the token they could only do what they can do anyway, which is to run programs here.
+    // Not the runner's token. In the container, a user of its own keeps the program from looking it up elsewhere.
     let passed_on = env::vars_os().filter(|(name, _)| {
         let name = name.to_string_lossy();
-        ["PATH", "HOME", "LANG", "TMPDIR"].contains(&&*name) || name.starts_with("npm_config_") || name.starts_with("UV_")
+        ["PATH", "LANG", "TMPDIR"].contains(&&*name) || name.starts_with("npm_config_") || name.starts_with("UV_")
     });
     command
         .args(&definition.args)
         .env_clear()
         .envs(passed_on)
+        .env("HOME", &home.path)
+        .env(login::VARIABLE, open)
+        // For programs that bring an `xdg-open` of their own, which looks here.
+        .env("BROWSER", "xdg-open")
+        .current_dir(&home.path)
         .envs(&definition.env)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -263,8 +267,8 @@ fn command(definition: &Definition) -> Command {
         // npx and uvx start the real server as a child. A group of their own lets us end all of them.
         .process_group(0)
         .kill_on_drop(true);
-    if let Some(home) = env::var_os("HOME") {
-        command.current_dir(home);
+    if let Some(user) = home.user {
+        command.uid(user).gid(user);
     }
     command
 }

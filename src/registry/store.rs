@@ -13,6 +13,8 @@ use super::Registry;
 use crate::util;
 
 const NONCE: usize = 24;
+/// The state of earlier days is kept next to the file, for when someone deletes the wrong thing.
+const DAYS_KEPT: usize = 14;
 
 /// The state file. It holds API keys and refresh tokens, so all of it is encrypted.
 pub struct Store {
@@ -38,19 +40,49 @@ impl Store {
 
     /// Replaces the file in one step, so a crash leaves either the old state or the new one.
     pub fn save(&self, registry: &Registry) -> anyhow::Result<()> {
-        let nonce = util::random_bytes::<NONCE>();
-        let plain = serde_json::to_vec(&registry.snapshot())?;
-        let Ok(sealed) = self.cipher.encrypt(&XNonce::from(nonce), plain.as_slice()) else {
-            bail!("cannot encrypt the state");
-        };
+        let sealed = self.seal(registry)?;
+        self.keep_yesterday()?;
         let draft = self.path.with_extension("new");
         let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&draft)?;
-        file.write_all(&nonce)?;
         file.write_all(&sealed)?;
         file.sync_all()?;
         fs::rename(&draft, &self.path)?;
         File::open(self.path.parent().unwrap_or(Path::new(".")))?.sync_all()?;
         Ok(())
+    }
+
+    /// Before the first change of a day, puts the state it started with aside.
+    fn keep_yesterday(&self) -> anyhow::Result<()> {
+        let folder = self.path.with_file_name("earlier");
+        let copy = folder.join(format!("haven-{}.bin", util::date(util::now())));
+        if copy.exists() || !self.path.exists() {
+            return Ok(());
+        }
+        fs::create_dir_all(&folder)?;
+        // The file itself is never written to, only replaced, so a second name for it is as good as a copy.
+        fs::hard_link(&self.path, &copy)?;
+        let mut copies: Vec<_> = fs::read_dir(&folder)?.filter_map(|entry| Some(entry.ok()?.path())).collect();
+        copies.sort_unstable();
+        for old in copies.iter().rev().skip(DAYS_KEPT) {
+            fs::remove_file(old)?;
+        }
+        Ok(())
+    }
+
+    /// The whole state, encrypted: the content of the file, and of a backup.
+    pub fn seal(&self, registry: &Registry) -> anyhow::Result<Vec<u8>> {
+        let nonce = util::random_bytes::<NONCE>();
+        let plain = serde_json::to_vec(&registry.snapshot())?;
+        let Ok(sealed) = self.cipher.encrypt(&XNonce::from(nonce), plain.as_slice()) else {
+            bail!("cannot encrypt the state");
+        };
+        Ok([nonce.as_slice(), &sealed].concat())
+    }
+
+    /// Opens a backup, which another gateway with another secret may have written.
+    pub fn open_backup(sealed: &[u8], secret: &str) -> anyhow::Result<Registry> {
+        let path = PathBuf::from("the backup");
+        Self { path, cipher: XChaCha20Poly1305::new(&Sha256::digest(secret)) }.unseal(sealed)
     }
 
     fn unseal(&self, sealed: &[u8]) -> anyhow::Result<Registry> {
@@ -66,13 +98,16 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeSet;
+
     use super::*;
     use crate::registry::{ServerSpec, Transport};
 
     fn example() -> ServerSpec {
         let headers = [("X-Api-Key".to_owned(), "very-secret".to_owned())].into();
         let url = "https://mcp.example.com/mcp".parse().unwrap();
-        ServerSpec { name: "example".into(), enabled: true, transport: Transport::Http { url, headers, client: None } }
+        let transport = Transport::Http { url, headers, client: None };
+        ServerSpec { name: "example".into(), enabled: true, hidden_tools: BTreeSet::default(), transport }
     }
 
     #[test]
@@ -83,11 +118,39 @@ mod tests {
         store.save(&registry).unwrap();
 
         let (_, reopened) = Store::open(folder.path(), "first secret").unwrap();
-        assert_eq!(reopened.key, registry.key);
+        assert_eq!(reopened.keys["default"].secret, registry.keys["default"].secret);
         assert_eq!(reopened.servers["example"].spec, example());
 
         let raw = fs::read(folder.path().join("haven.bin")).unwrap();
         assert!(!raw.windows(11).any(|window| window == b"very-secret"));
+    }
+
+    #[test]
+    fn a_file_from_version_0_1_keeps_its_key() {
+        let folder = tempfile::tempdir().unwrap();
+        let (store, _) = Store::open(folder.path(), "secret").unwrap();
+        let old = br#"{ "key": "old-key", "servers": [{ "name": "a", "enabled": true, "kind": "http", "url": "https://a.example/" }] }"#;
+        let nonce = [7; NONCE];
+        let sealed = store.cipher.encrypt(&XNonce::from(nonce), old.as_slice()).unwrap();
+        fs::write(folder.path().join("haven.bin"), [nonce.as_slice(), &sealed].concat()).unwrap();
+
+        let (_, registry) = Store::open(folder.path(), "secret").unwrap();
+        assert_eq!(registry.key("old-key").map(|(name, key)| (name, key.opens("a"))), Some(("default", true)));
+    }
+
+    #[test]
+    fn the_state_a_day_started_with_is_kept() {
+        let folder = tempfile::tempdir().unwrap();
+        let (store, mut registry) = Store::open(folder.path(), "secret").unwrap();
+        registry.put(example());
+        store.save(&registry).unwrap();
+        registry.remove("example");
+        store.save(&registry).unwrap();
+        let earlier: Vec<_> = fs::read_dir(folder.path().join("earlier")).unwrap().map(|entry| entry.unwrap().path()).collect();
+        assert_eq!(earlier.len(), 1);
+        let backup = fs::read(&earlier[0]).unwrap();
+        assert!(Store::open_backup(&backup, "secret").unwrap().servers.is_empty(), "the state before the first change");
+        assert!(Store::open_backup(&backup, "other").is_err());
     }
 
     #[test]

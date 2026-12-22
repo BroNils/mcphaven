@@ -8,6 +8,7 @@ use tokio::time;
 use url::Url;
 
 use crate::{
+    notify,
     registry::{OAuthClient, Server},
     state::Haven,
     util,
@@ -154,7 +155,7 @@ async fn renew_once(haven: &Arc<Haven>, server: &Server, spent: &Arc<Credentials
         }
         Err(error) => {
             if matches!(error, TokenError::Refused(_)) {
-                server.live.set_needs_login(true);
+                notify::login_ended(haven, server);
             }
             Err(error.into())
         }

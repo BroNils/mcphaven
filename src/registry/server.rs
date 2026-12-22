@@ -1,13 +1,17 @@
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU32, Ordering},
 };
 
 use arc_swap::ArcSwapOption;
 use tokio::sync::Mutex;
 
 use super::{ServerSpec, Transport};
-use crate::{gateway::Stats, oauth::Credentials, probe::Probe};
+use crate::{
+    gateway::{Failures, Stats},
+    oauth::Credentials,
+    probe::Probe,
+};
 
 pub struct Server {
     pub spec: ServerSpec,
@@ -21,6 +25,9 @@ pub struct Live {
     /// Held while tokens are being renewed: a refresh token may work only once.
     pub renewal: Mutex<()>,
     pub stats: Stats,
+    pub failures: Failures,
+    /// How many checks in a row have failed.
+    pub failed_checks: AtomicU32,
     pub probe: ArcSwapOption<Probe>,
     needs_login: AtomicBool,
 }
@@ -30,18 +37,22 @@ impl Live {
         self.needs_login.load(Ordering::Relaxed)
     }
 
-    pub fn set_needs_login(&self, value: bool) {
-        self.needs_login.store(value, Ordering::Relaxed);
+    /// Returns what it was before.
+    pub fn set_needs_login(&self, value: bool) -> bool {
+        self.needs_login.swap(value, Ordering::Relaxed)
     }
 }
 
 impl Server {
     /// The state an edited server starts with. Pointing it somewhere else must not send the old login there.
     pub(super) fn live_for(&self, spec: &ServerSpec) -> Arc<Live> {
-        let same_target = match (&self.spec.transport, &spec.transport) {
+        if self.has_same_target(spec) { Arc::clone(&self.live) } else { Arc::default() }
+    }
+
+    pub(super) fn has_same_target(&self, spec: &ServerSpec) -> bool {
+        match (&self.spec.transport, &spec.transport) {
             (Transport::Http { url: old, .. }, Transport::Http { url: new, .. }) => old == new,
             (old, new) => old == new,
-        };
-        if same_target { Arc::clone(&self.live) } else { Arc::default() }
+        }
     }
 }

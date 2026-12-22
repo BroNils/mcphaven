@@ -17,6 +17,11 @@ pub enum Command {
     Serve(ServeConfig),
     /// Run local (stdio) servers for a gateway. Belongs in its own container.
     Runner(RunnerConfig),
+    /// Run a browser that is shown in the dashboard, for logins of local servers. Belongs in its own container.
+    Browser(BrowserConfig),
+    /// Show a page in the dashboard. What local servers get when they call `xdg-open`.
+    #[command(hide = true)]
+    Open { page: String },
     /// Exit 0 when the URL answers with a success status. For container health checks.
     Healthcheck { url: String },
 }
@@ -41,6 +46,25 @@ pub struct ServeConfig {
     pub runner_url: Option<Url>,
     #[arg(long, env = "MCPHAVEN_RUNNER_TOKEN", hide_env_values = true)]
     pub runner_token: Option<String>,
+    /// Address of `mcphaven browser`. Without it, people log in to local servers with their own browser only.
+    #[arg(long, env = "MCPHAVEN_BROWSER_URL", requires = "browser_token")]
+    pub browser_url: Option<Url>,
+    #[arg(long, env = "MCPHAVEN_BROWSER_TOKEN", hide_env_values = true)]
+    pub browser_token: Option<String>,
+    /// The MCP registry that the dashboard searches.
+    #[arg(long, env = "MCPHAVEN_CATALOG_URL", default_value = "https://registry.modelcontextprotocol.io/")]
+    pub catalog_url: Url,
+}
+
+#[derive(Args, Clone)]
+pub struct BrowserConfig {
+    #[arg(long, env = "MCPHAVEN_LISTEN", default_value = "0.0.0.0:8082")]
+    pub listen: SocketAddr,
+    #[arg(long, env = "MCPHAVEN_BROWSER_TOKEN", hide_env_values = true, value_parser = long_enough::<32>)]
+    pub token: String,
+    /// The Chromium to run.
+    #[arg(long, env = "MCPHAVEN_CHROMIUM", default_value = "chromium")]
+    pub chromium: PathBuf,
 }
 
 #[derive(Args, Clone)]
@@ -52,6 +76,9 @@ pub struct RunnerConfig {
     /// Stop a local server after this many seconds without a request. The next request starts it again.
     #[arg(long, env = "MCPHAVEN_IDLE_SECONDS", default_value = "1800", value_parser = seconds)]
     pub idle: Duration,
+    /// Folder for the files of local servers. Each gets its own, and as root also a user of its own.
+    #[arg(long, env = "MCPHAVEN_PROGRAMS_DIR", default_value = "/programs")]
+    pub programs_dir: PathBuf,
 }
 
 fn long_enough<const MIN: usize>(value: &str) -> Result<String, String> {

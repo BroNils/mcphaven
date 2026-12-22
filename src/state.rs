@@ -17,6 +17,7 @@ use url::Url;
 
 use crate::{
     admin::Sessions,
+    browser::BrowserClient,
     config::ServeConfig,
     error::ApiError,
     oauth::{Credentials, PendingLogins},
@@ -29,6 +30,7 @@ pub struct Haven {
     pub config: ServeConfig,
     pub http: reqwest::Client,
     pub runner: Option<RunnerClient>,
+    pub browser: Option<BrowserClient>,
     pub sessions: Sessions,
     pub logins: PendingLogins,
     registry: ArcSwap<Registry>,
@@ -47,8 +49,10 @@ impl Haven {
             .redirect(redirect::Policy::custom(follow))
             .build()?;
         let runner = config.runner_url.clone().zip(config.runner_token.clone());
+        let browser = config.browser_url.clone().zip(config.browser_token.clone());
         Ok(Arc::new(Self {
             runner: runner.map(|(url, token)| RunnerClient::new(url, &token, http.clone())).transpose()?,
+            browser: browser.map(|(url, token)| BrowserClient::new(url, token, http.clone())),
             sessions: Sessions::new(&config),
             logins: PendingLogins::default(),
             registry: ArcSwap::from_pointee(registry),
@@ -68,10 +72,14 @@ impl Haven {
         self.registry.load_full()
     }
 
-    /// Address of every server, up to its name. Contains the key.
+    /// Address of every server, up to its name.
     pub fn endpoint(&self) -> Url {
-        let path = format!("mcp/{}/", self.registry.load().key);
-        self.config.public_url.join(&path).expect("a key is a valid path")
+        self.config.public_url.join("mcp/").expect("a fixed path joins any address")
+    }
+
+    /// The whole state for safekeeping, encrypted like the file on disk.
+    pub async fn backup(&self) -> anyhow::Result<Vec<u8>> {
+        self.store.lock().await.seal(&self.registry.load_full())
     }
 
     pub fn runner_online(&self) -> bool {

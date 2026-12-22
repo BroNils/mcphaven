@@ -40,7 +40,7 @@ async fn the_official_client_can_use_a_local_server() {
     assert_eq!((&server["probe"]["outcome"], &server["probe"]["title"]), (&json!("ready"), &json!("stdio_server")));
 
     let client = ().serve(StreamableHttpClientTransport::from_uri(gateway.address("local").await)).await.unwrap();
-    assert_eq!(client.list_all_tools().await.unwrap().len(), 8);
+    assert_eq!(client.list_all_tools().await.unwrap().len(), 9);
     let arguments = json!({ "text": "hi" }).as_object().cloned().unwrap();
     let answer = client.call_tool(CallToolRequestParams::new("echo").with_arguments(arguments)).await.unwrap();
     assert_eq!(answer.content[0].as_text().unwrap().text, "hi");
@@ -219,4 +219,45 @@ async fn large_arguments_and_older_clients_are_welcome() {
     let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-03-26" } });
     let answer = gateway.http.post(gateway.address("local").await).json(&hello).send().await.unwrap();
     assert_eq!(answer.json::<Value>().await.unwrap()["result"]["protocolVersion"], "2025-03-26");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_can_log_in_through_the_persons_browser() {
+    let gateway = Gateway::start().await;
+    gateway.add("local", program()).await;
+    gateway.checked("local").await;
+    let person = async {
+        let page = loop {
+            time::sleep(Duration::from_millis(50)).await;
+            if let Some(page) = gateway.server("local").await["login_page"].as_str() {
+                break page.parse::<url::Url>().unwrap();
+            }
+        };
+        assert_eq!(page.host_str(), Some("login.example"));
+        let back = page.query_pairs().find(|(name, _)| name == "redirect_uri").unwrap().1.into_owned();
+        let elsewhere = gateway.post("/api/servers/local/local", json!({ "url": "http://192.0.2.1/" })).await;
+        assert_eq!(elsewhere.status(), StatusCode::BAD_GATEWAY, "only pages of programs on localhost");
+        let answer = gateway.post("/api/servers/local/local", json!({ "url": format!("{back}?code=42") })).await;
+        assert_eq!(answer.json::<Value>().await.unwrap()["status"], 200);
+    };
+    let arguments = json!({ "arguments": { "page": "https://login.example/start" } });
+    let (stream, ()) = future::join(call(&gateway, json!(1), "login", arguments), person).await;
+    assert_eq!(text(&stream), "/callback?code=42");
+    gateway.http.delete(format!("{}/api/servers/local/local", gateway.url)).send().await.unwrap();
+    assert_eq!(gateway.server("local").await["login_page"], Value::Null);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_program_has_a_folder_that_goes_with_it() {
+    let gateway = Gateway::start().await;
+    gateway.add("local", program()).await;
+    let environment: Value = serde_json::from_str(&text(&call(&gateway, json!(1), "env", json!({})).await)).unwrap();
+    let home = std::path::Path::new(environment["HOME"].as_str().unwrap()).to_owned();
+    assert!(home.is_dir());
+
+    gateway.put("/api/servers/local", json!({ "name": "other" })).await;
+    gateway.checked("other").await;
+    assert!(home.is_dir(), "a new name does not cost the program its files");
+    gateway.http.delete(format!("{}/api/servers/other", gateway.url)).send().await.unwrap();
+    assert!(!home.exists());
 }
