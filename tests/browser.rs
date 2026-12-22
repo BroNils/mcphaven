@@ -52,7 +52,9 @@ async fn a_person_logs_in_to_a_local_server_in_the_built_in_browser() {
     let form = async |RawQuery(query): RawQuery| {
         let query = query.unwrap();
         let back = url::form_urlencoded::parse(query.as_bytes()).find(|(name, _)| name == "redirect_uri").unwrap().1.into_owned();
-        Html(format!("<title>Form</title><form action='{back}'><input name='user' autofocus></form>"))
+        Html(format!(
+            "<form action='{back}'><input name='user' autofocus></form><script>setTimeout(() => document.title = 'Form', 500)</script>"
+        ))
     };
     let login = listen(|_| Router::new().route("/start", get(start)).route("/form", get(form))).await;
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/stdio_server.py");
@@ -81,18 +83,9 @@ async fn a_person_logs_in_to_a_local_server_in_the_built_in_browser() {
         wait_for(&mut screen, &mut buffer, b's', state("Start")).await;
         wait_for(&mut screen, &mut buffer, b'p', |part| part.starts_with(&[0xff, 0xd8])).await;
 
-        // Chromium ignores clicks on a page that it has not drawn yet. A person would click again, and so does this.
         let click = |action: &str| json!({ "kind": "mouse", "action": action, "x": 100, "y": 100, "clicks": 1 });
-        let clicking = async {
-            loop {
-                gateway.post("/api/browser/input", json!([click("down"), click("up")])).await;
-                time::sleep(Duration::from_secs(99)).await;
-            }
-        };
-        tokio::select! {
-            _ = wait_for(&mut screen, &mut buffer, b's', state("Form")) => {}
-            () = clicking => {}
-        }
+        gateway.post("/api/browser/input", json!([click("down"), click("up")])).await;
+        wait_for(&mut screen, &mut buffer, b's', state("Form")).await;
         time::sleep(Duration::from_millis(300)).await;
         let enter = |down: bool| json!({ "kind": "key", "down": down, "key": "Enter", "code": "Enter", "number": 13 });
         gateway.post("/api/browser/input", json!([{ "kind": "text", "text": "raka @1" }, enter(true), enter(false)])).await;

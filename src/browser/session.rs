@@ -196,7 +196,7 @@ impl Driver {
     async fn run(mut self, mut chromium: Chromium, mut inputs: mpsc::UnboundedReceiver<Vec<Input>>, seen: watch::Sender<()>) {
         let end = Instant::now() + LONGEST;
         let mut last_seen = Instant::now();
-        let mut turns = time::interval(Duration::from_secs(5));
+        let mut turns = time::interval(Duration::from_secs(1));
         let mut acknowledgements = VecDeque::new();
         loop {
             let pause = async {
@@ -229,6 +229,8 @@ impl Driver {
                     }
                 }
                 _ = turns.tick() => {
+                    // Titles come late, and pages change them without loading anything.
+                    self.look();
                     if seen.receiver_count() > 0 {
                         last_seen = Instant::now();
                     }
@@ -280,8 +282,6 @@ impl Driver {
                 }
             }
             "Target.targetInfoChanged" => self.describe(&params["targetInfo"]),
-            // Chromium does not tell when the title of a page becomes known.
-            "Page.domContentEventFired" | "Page.loadEventFired" if is_shown => self.look(),
             "Page.screencastFrame" if is_shown => {
                 if let Some(picture) = params["data"].as_str().and_then(|data| STANDARD.decode(data).ok()) {
                     self.pictures.send_replace(picture.into());
