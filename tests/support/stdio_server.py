@@ -28,6 +28,8 @@ for line in sys.stdin:
     elif method == "tools/list":
         names = ["close", "echo", "env", "hold", "pid", "quit", "release", "slow"]
         send({"id": number, "result": {"tools": [{"name": name, "inputSchema": {"type": "object"}} for name in names]}})
+    elif "error" in message:
+        answer(number, "done")
     elif method == "notifications/cancelled":
         held.remove(params["requestId"])
     elif method == "tools/call":
@@ -45,9 +47,8 @@ for line in sys.stdin:
         elif name == "slow":
             token = params["_meta"]["progressToken"]
             send({"method": "notifications/progress", "params": {"progressToken": token, "progress": 1}})
-            send({"id": "from-server", "method": "roots/list"})
-            assert "error" in json.loads(sys.stdin.readline())
-            answer(number, "done")
+            # Answered once the runner has refused this, whatever else arrives in between.
+            send({"id": number, "method": "roots/list"})
         else:
             answer(number, {"echo": params.get("arguments", {}).get("text"), "env": json.dumps(dict(os.environ)),
                             "pid": f"{os.getpid()} {initialized}"}[name])
