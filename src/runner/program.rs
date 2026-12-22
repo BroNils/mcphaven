@@ -7,7 +7,7 @@ use std::{
     time::Duration,
 };
 
-use anyhow::{anyhow, ensure};
+use anyhow::{bail, ensure};
 use tokio::sync::{Mutex as AsyncMutex, Notify};
 use url::Url;
 
@@ -59,22 +59,23 @@ impl Program {
             }
             ensure!(!program.retired.load(Ordering::SeqCst), "this server was changed or removed");
             program.set_login(None);
+            tokio::pin!(interrupted);
             let start = async {
                 let predecessor = program.predecessor.lock().unwrap_or_else(PoisonError::into_inner).clone();
                 if let Some(predecessor) = predecessor {
-                    predecessor.retire().await;
+                    tokio::select! {
+                        () = predecessor.retire() => {}
+                        () = &mut interrupted => bail!("stopped while starting"),
+                    }
                     // Forgotten only now: if this start is interrupted, the next one has to wait as well.
                     program.predecessor.lock().unwrap_or_else(PoisonError::into_inner).take();
                 }
                 let home = runner.homes.open(&program.definition.home)?;
                 let port = runner.config.listen.port();
                 let open = format!("http://127.0.0.1:{port}/open/{}", program.open_token);
-                Process::start(&program.definition, &home, &open, &program).await
+                Process::start(&program.definition, &home, &open, &program, interrupted).await
             };
-            let started = tokio::select! {
-                started = start => started,
-                () = interrupted => Err(anyhow!("stopped while starting")),
-            };
+            let started = start.await;
             let process = Arc::new(started.inspect_err(|error| program.log.push(&format!("mcphaven: {error:#}")))?);
             *slot = Some(Arc::clone(&process));
             Ok(process)

@@ -42,13 +42,13 @@ if as "$one" ls "$other_home" || as "$one" cat /proc/1/environ || as "$one" ls /
   exit 1
 fi
 
-# Nothing of a program survives its server, not even a process that has left the group.
-api "$gateway/api/servers" -d '[{"name":"stray","kind":"local","command":"sh","args":["-c","setsid sleep 98765 & sleep 3"]}]'
+# Nothing of a program survives its server, not even a process that has left the group, and not if it was still starting.
+stray='trap "" TERM; mkdir files; cd files; seq 5000 | xargs touch; chmod 500 .; setsid sleep 98765 & while :; do sleep 1; done'
+api "$gateway/api/servers" -d "$(jq -n --arg script "$stray" '[{ name: "stray", kind: "local", command: "sh", args: ["-c", $script] }]')"
 strays() { docker compose exec -T runner sh -c 'cat /proc/[0-9]*/cmdline 2> /dev/null' | tr '\0' ' ' | grep -c 'sleep 9876[5]'; }
 for _ in $(seq 20); do [ "$(strays)" -gt 0 ] && seen=yes && break; sleep 0.5; done
 [ "${seen:-}" = yes ]
 api "$gateway/api/servers/stray" -X DELETE
-sleep 1
 [ "$(strays)" = 0 ]
 [ "$(docker compose exec -T runner sh -c 'ls -d /programs/*/' | wc -l)" = 2 ]
 

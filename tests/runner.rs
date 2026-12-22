@@ -261,3 +261,20 @@ async fn every_program_has_a_folder_that_goes_with_it() {
     gateway.http.delete(format!("{}/api/servers/other", gateway.url)).send().await.unwrap();
     assert!(!home.exists());
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_removed_while_starting_is_gone_before_its_files_are() {
+    let gateway = Gateway::start().await;
+    // It says hello to nobody, and does not take a polite request to quit either.
+    let script = "trap '' TERM; echo $$ >&2; while :; do sleep 0.1; done";
+    gateway.add("local", json!({ "kind": "local", "command": "sh", "args": ["-c", script] })).await;
+    let process = loop {
+        time::sleep(Duration::from_millis(50)).await;
+        if let Some(number) = log(&gateway).await.first() {
+            break format!("/proc/{number}");
+        }
+    };
+    assert!(std::path::Path::new(&process).exists());
+    gateway.http.delete(format!("{}/api/servers/local", gateway.url)).send().await.unwrap();
+    assert!(!std::path::Path::new(&process).exists());
+}

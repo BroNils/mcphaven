@@ -1,6 +1,7 @@
 use std::{
     collections::HashMap,
     env, io,
+    pin::Pin,
     process::Stdio,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -15,7 +16,7 @@ use serde_json::{Map, Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::{mpsc, watch},
+    sync::{futures::Notified, mpsc, watch},
     task::JoinHandle,
     time,
 };
@@ -55,7 +56,15 @@ struct Waiting {
 }
 
 impl Process {
-    pub async fn start(definition: &Definition, home: &Home, open: &str, program: &Arc<Program>) -> anyhow::Result<Self> {
+    /// Starts a program and greets it. When it is interrupted, it still waits for the program to be gone: whoever comes
+    /// next may use the same folder and user.
+    pub async fn start(
+        definition: &Definition,
+        home: &Home,
+        open: &str,
+        program: &Arc<Program>,
+        interrupted: Pin<&mut Notified<'_>>,
+    ) -> anyhow::Result<Self> {
         let mut child = command(definition, home, open).spawn().map_err(|error| match error.kind() {
             io::ErrorKind::NotFound => anyhow::anyhow!("the runner has no program named “{}”", definition.command),
             _ => anyhow::anyhow!("cannot start “{}”: {error}", definition.command),
@@ -83,7 +92,14 @@ impl Process {
         tokio::spawn(supervise(child, reader, quit_requested, has_ended, Arc::clone(&link), owner));
 
         let mut process = Self { greeting: None, link, quit, ended };
-        match time::timeout(PATIENCE, process.greet()).await {
+        let greeting = tokio::select! {
+            greeting = time::timeout(PATIENCE, process.greet()) => greeting,
+            () = interrupted => {
+                process.stop().await;
+                bail!("stopped while starting");
+            }
+        };
+        match greeting {
             Ok(Ok(greeting)) => process.greeting = greeting,
             Ok(Err(error)) => {
                 process.stop().await;
