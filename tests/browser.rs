@@ -10,29 +10,46 @@ use serde_json::{Value, json};
 use support::{Gateway, listen};
 use tokio::time;
 
-/// Reads the parts of the screen until one of the given kind satisfies the condition.
-async fn wait_for(answer: &mut reqwest::Response, buffer: &mut Vec<u8>, kind: u8, wanted: impl Fn(&[u8]) -> bool) -> Vec<u8> {
-    let mut seen = Vec::new();
-    let read = async {
-        loop {
-            while buffer.len() >= 5 {
-                let length = u32::from_be_bytes(buffer[1..5].try_into().unwrap()) as usize;
-                if buffer.len() < 5 + length {
-                    break;
+/// What the browser has shown so far.
+struct Screen {
+    answer: reqwest::Response,
+    buffer: Vec<u8>,
+    parts: Vec<(u8, Vec<u8>)>,
+}
+
+impl Screen {
+    async fn of(gateway: &Gateway) -> Self {
+        let answer = gateway.http.get(format!("{}/api/browser/screen", gateway.url)).send().await.unwrap();
+        Self { answer, buffer: Vec::new(), parts: Vec::new() }
+    }
+
+    /// Waits for a part of this kind that satisfies the condition. It may have come before: pictures and news have no
+    /// fixed order.
+    async fn wait_for(&mut self, kind: u8, wanted: impl Fn(&[u8]) -> bool) -> Vec<u8> {
+        let read = async {
+            loop {
+                if let Some((_, part)) = self.parts.iter().find(|(other, part)| *other == kind && wanted(part)) {
+                    return part.clone();
                 }
-                let rest = buffer.split_off(5 + length);
-                let part = std::mem::replace(buffer, rest);
-                if part[0] == kind && wanted(&part[5..]) {
-                    return part[5..].to_vec();
+                self.buffer.extend_from_slice(&self.answer.chunk().await.unwrap().expect("the browser is still there"));
+                while self.buffer.len() >= 5 {
+                    let length = u32::from_be_bytes(self.buffer[1..5].try_into().unwrap()) as usize;
+                    if self.buffer.len() < 5 + length {
+                        break;
+                    }
+                    let rest = self.buffer.split_off(5 + length);
+                    let part = std::mem::replace(&mut self.buffer, rest);
+                    self.parts.push((part[0], part[5..].to_vec()));
                 }
-                let content = if part[0] == b'p' { "picture".into() } else { String::from_utf8_lossy(&part[5..]).into_owned() };
-                seen.push(content);
             }
-            buffer.extend_from_slice(&answer.chunk().await.unwrap().expect("the browser is still there"));
+        };
+        if let Ok(part) = time::timeout(Duration::from_secs(20), read).await {
+            return part;
         }
-    };
-    let found = time::timeout(Duration::from_secs(20), read).await;
-    found.unwrap_or_else(|_| panic!("waited in vain for a part of kind {}, and saw {seen:#?}", char::from(kind)))
+        let text = |part: &[u8]| String::from_utf8_lossy(&part[..part.len().min(200)]).into_owned();
+        let seen: Vec<_> = self.parts.iter().map(|(kind, part)| (char::from(*kind), text(part))).collect();
+        panic!("waited in vain for a part of kind {}, and saw {seen:#?}", char::from(kind))
+    }
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -77,21 +94,20 @@ async fn a_person_logs_in_to_a_local_server_in_the_built_in_browser() {
         };
         let open = gateway.post("/api/browser", json!({ "url": page, "width": 500, "height": 400 })).await;
         assert_eq!(open.status(), StatusCode::NO_CONTENT, "{}", open.text().await.unwrap());
-        let mut screen = gateway.http.get(format!("{}/api/browser/screen", gateway.url)).send().await.unwrap();
-        let mut buffer = Vec::new();
+        let mut screen = Screen::of(&gateway).await;
         let state = |title: &'static str| move |part: &[u8]| serde_json::from_slice::<Value>(part).unwrap()["title"] == title;
-        wait_for(&mut screen, &mut buffer, b's', state("Start")).await;
-        wait_for(&mut screen, &mut buffer, b'p', |part| part.starts_with(&[0xff, 0xd8])).await;
+        screen.wait_for(b's', state("Start")).await;
+        screen.wait_for(b'p', |part| part.starts_with(&[0xff, 0xd8])).await;
 
         let click = |action: &str| json!({ "kind": "mouse", "action": action, "x": 100, "y": 100, "clicks": 1 });
         gateway.post("/api/browser/input", json!([click("down"), click("up")])).await;
-        wait_for(&mut screen, &mut buffer, b's', state("Form")).await;
+        screen.wait_for(b's', state("Form")).await;
         time::sleep(Duration::from_millis(300)).await;
         let enter = |down: bool| json!({ "kind": "key", "down": down, "key": "Enter", "code": "Enter", "number": 13 });
         gateway.post("/api/browser/input", json!([{ "kind": "text", "text": "raka @1" }, enter(true), enter(false)])).await;
 
         // The dashboard carries the request to localhost over to the program, and the answer back.
-        let request = wait_for(&mut screen, &mut buffer, b'r', |part| String::from_utf8_lossy(part).contains("/callback")).await;
+        let request = screen.wait_for(b'r', |part| String::from_utf8_lossy(part).contains("/callback")).await;
         let request: Value = serde_json::from_slice(&request).unwrap();
         let answer =
             gateway.post("/api/servers/local/local", json!({ "method": request["method"], "url": request["url"] })).await;
@@ -100,9 +116,9 @@ async fn a_person_logs_in_to_a_local_server_in_the_built_in_browser() {
         let answer = json!({ "kind": "answer", "id": request["id"], "status": 200, "headers": headers, "body": answer["body"] });
         let taken = gateway.post("/api/browser/input", json!([answer])).await;
         assert_eq!(taken.status(), StatusCode::NO_CONTENT, "{} {answer}", taken.text().await.unwrap());
-        wait_for(&mut screen, &mut buffer, b's', state("Done")).await;
+        screen.wait_for(b's', state("Done")).await;
         gateway.http.delete(format!("{}/api/browser", gateway.url)).send().await.unwrap();
-        assert!(time::timeout(Duration::from_secs(5), screen.bytes_stream().for_each(async |_| {})).await.is_ok());
+        assert!(time::timeout(Duration::from_secs(5), screen.answer.bytes_stream().for_each(async |_| {})).await.is_ok());
     };
     let (stream, ()) = future::join(call, person).await;
     assert!(stream.contains("/callback?user=raka+%401"), "{stream}");
@@ -115,6 +131,6 @@ async fn a_page_on_localhost_is_fetched_from_the_local_server() {
     }
     let gateway = Gateway::start().await;
     gateway.post("/api/browser", json!({ "url": "http://localhost:1/setup", "width": 500, "height": 400 })).await;
-    let mut screen = gateway.http.get(format!("{}/api/browser/screen", gateway.url)).send().await.unwrap();
-    wait_for(&mut screen, &mut Vec::new(), b'r', |part| String::from_utf8_lossy(part).contains("/setup")).await;
+    let mut screen = Screen::of(&gateway).await;
+    screen.wait_for(b'r', |part| String::from_utf8_lossy(part).contains("/setup")).await;
 }

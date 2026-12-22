@@ -282,6 +282,7 @@ impl Driver {
                 }
             }
             "Target.targetInfoChanged" => self.describe(&params["targetInfo"]),
+            "Page.domContentEventFired" | "Page.loadEventFired" if is_shown => self.look(),
             "Page.screencastFrame" if is_shown => {
                 if let Some(picture) = params["data"].as_str().and_then(|data| STANDARD.decode(data).ok()) {
                     self.pictures.send_replace(picture.into());
