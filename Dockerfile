@@ -44,7 +44,7 @@ ENTRYPOINT ["mcphaven"]
 CMD ["runner"]
 
 FROM debian:trixie-slim AS browser
-RUN apt-get update && apt-get install --yes --no-install-recommends chromium fonts-liberation fonts-noto-core \
+RUN apt-get update && apt-get install --yes --no-install-recommends ca-certificates chromium fonts-liberation fonts-noto-core \
   && rm -rf /var/lib/apt/lists/* && useradd --create-home browser
 COPY --from=build /src/target/release/mcphaven /usr/local/bin/mcphaven
 USER browser

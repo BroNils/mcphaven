@@ -43,23 +43,23 @@ struct Runner {
     config: RunnerConfig,
     homes: Homes,
     programs: ArcSwap<BTreeMap<String, Arc<Program>>>,
-    /// Held while the list of programs changes.
-    change: Mutex<()>,
+    /// Held while the list of programs changes. Programs that are no longer on it, but may still be quitting.
+    leaving: Mutex<Vec<Arc<Program>>>,
 }
 
 pub async fn run(config: RunnerConfig) -> anyhow::Result<()> {
     let listener = TcpListener::bind(config.listen).await?;
     tracing::info!("runner listening on {}", config.listen);
-    let (router, stop) = router(config);
+    let (router, stop) = router(config)?;
     axum::serve(listener, router).with_graceful_shutdown(serve::shutdown_signal()).await?;
     stop.await;
     Ok(())
 }
 
 /// The runner's HTTP interface, and a future that stops every program.
-pub fn router(config: RunnerConfig) -> (Router, impl Future<Output = ()>) {
-    let homes = Homes::new(config.programs_dir.clone());
-    let runner = Arc::new(Runner { config, homes, programs: ArcSwap::default(), change: Mutex::default() });
+pub fn router(config: RunnerConfig) -> anyhow::Result<(Router, impl Future<Output = ()>)> {
+    let homes = Homes::open_all(config.programs_dir.clone())?;
+    let runner = Arc::new(Runner { config, homes, programs: ArcSwap::default(), leaving: Mutex::default() });
     tokio::spawn(stop_idle(Arc::downgrade(&runner)));
     let router = Router::new()
         .route("/programs", put(replace))
@@ -77,7 +77,7 @@ pub fn router(config: RunnerConfig) -> (Router, impl Future<Output = ()>) {
     let stop = async move {
         future::join_all(runner.programs.load_full().values().map(|program| program.retire())).await;
     };
-    (router, stop)
+    Ok((router, stop))
 }
 
 async fn authorize(State(runner): State<Arc<Runner>>, request: Request, next: Next) -> Response {
@@ -90,18 +90,25 @@ async fn authorize(State(runner): State<Arc<Runner>>, request: Request, next: Ne
 
 /// Makes the runner run exactly these programs. Unchanged ones keep running, so repeating the call is harmless.
 async fn replace(State(runner): State<Arc<Runner>>, Json(wanted): Json<Programs>) -> StatusCode {
-    let _turn = runner.change.lock().await;
+    let mut leaving = runner.leaving.lock().await;
+    leaving.retain(|program| !program.has_left());
     let current = runner.programs.load_full();
     let next: BTreeMap<_, _> = wanted
         .into_iter()
         .map(|(name, definition)| {
             let kept = current.get(&name).filter(|program| program.definition == definition).cloned();
-            (name, kept.unwrap_or_else(|| Arc::new(Program::new(definition))))
+            let program = kept.unwrap_or_else(|| {
+                let mut earlier = current.values().chain(leaving.iter().rev());
+                let predecessor = earlier.find(|program| program.definition.home == definition.home).cloned();
+                Arc::new(Program::new(definition, predecessor))
+            });
+            (name, program)
         })
         .collect();
-    let dropped = current.iter().filter(|(name, old)| !next.get(*name).is_some_and(|new| Arc::ptr_eq(old, new)));
-    let dropped: Vec<_> = dropped.map(|(_, program)| Arc::clone(program)).collect();
+    let dropped = current.values().filter(|old| !next.values().any(|new| Arc::ptr_eq(old, new)));
+    let dropped: Vec<_> = dropped.cloned().collect();
     runner.programs.store(Arc::new(next));
+    leaving.extend(dropped.iter().cloned());
     // Programs may take a while to quit, and nobody has to wait for that.
     tokio::spawn(async move { future::join_all(dropped.iter().map(|program| program.retire())).await });
     StatusCode::NO_CONTENT
@@ -146,6 +153,10 @@ async fn local(State(runner): State<Arc<Runner>>, Path(name): Path<String>, Json
 }
 
 async fn remove_home(State(runner): State<Arc<Runner>>, Path(home): Path<String>) -> Response {
+    // Its files can go once the program has.
+    for program in runner.leaving.lock().await.iter().filter(|program| program.definition.home == home) {
+        program.retire().await;
+    }
     match runner.homes.remove(&home).await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(error) => (StatusCode::BAD_GATEWAY, format!("{error:#}")).into_response(),

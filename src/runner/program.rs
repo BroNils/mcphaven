@@ -28,10 +28,12 @@ pub struct Program {
     /// Where the program reports the page it wants to open. Unguessable, because other programs must not answer for it.
     pub open_token: String,
     login: Mutex<Option<Url>>,
+    /// The program that used the same folder and user until now. It has to be gone before this one starts.
+    predecessor: Mutex<Option<Arc<Self>>>,
 }
 
 impl Program {
-    pub fn new(definition: Definition) -> Self {
+    pub fn new(definition: Definition, predecessor: Option<Arc<Self>>) -> Self {
         Self {
             definition,
             log: Log::default(),
@@ -40,6 +42,7 @@ impl Program {
             retired: AtomicBool::new(false),
             open_token: util::random_token::<24>(),
             login: Mutex::default(),
+            predecessor: Mutex::new(predecessor),
         }
     }
 
@@ -57,6 +60,12 @@ impl Program {
             ensure!(!program.retired.load(Ordering::SeqCst), "this server was changed or removed");
             program.set_login(None);
             let start = async {
+                let predecessor = program.predecessor.lock().unwrap_or_else(PoisonError::into_inner).clone();
+                if let Some(predecessor) = predecessor {
+                    predecessor.retire().await;
+                    // Forgotten only now: if this start is interrupted, the next one has to wait as well.
+                    program.predecessor.lock().unwrap_or_else(PoisonError::into_inner).take();
+                }
                 let home = runner.homes.open(&program.definition.home)?;
                 let port = runner.config.listen.port();
                 let open = format!("http://127.0.0.1:{port}/open/{}", program.open_token);
@@ -94,15 +103,22 @@ impl Program {
     pub async fn stop(&self) {
         self.interrupt.notify_waiters();
         self.set_login(None);
-        if let Some(process) = self.process.lock().await.take() {
+        let mut slot = self.process.lock().await;
+        if let Some(process) = slot.as_ref() {
             process.stop().await;
         }
+        slot.take();
     }
 
     /// Stops the program for good, also for requests that still hold on to it.
     pub async fn retire(&self) {
         self.retired.store(true, Ordering::SeqCst);
         self.stop().await;
+    }
+
+    /// Whether it has been retired and nothing of it is running.
+    pub fn has_left(&self) -> bool {
+        self.retired.load(Ordering::SeqCst) && self.process.try_lock().is_ok_and(|slot| slot.is_none())
     }
 
     pub async fn stop_if_idle(&self, limit: Duration) -> bool {

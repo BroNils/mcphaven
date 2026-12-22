@@ -14,7 +14,7 @@ use std::{convert::Infallible, sync::Arc};
 use axum::{
     Json, Router,
     body::Body,
-    extract::{Request, State},
+    extract::{DefaultBodyLimit, Request, State},
     http::{StatusCode, header},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -27,6 +27,9 @@ use tokio::{net::TcpListener, sync::Mutex};
 
 use crate::{config::BrowserConfig, gateway::presented_key, serve, util};
 use session::{Input, Session, View};
+
+/// Room for the largest page that the runner passes on, in Base64.
+pub const LARGEST_INPUT: usize = 12 * 1024 * 1024;
 
 struct Service {
     config: BrowserConfig,
@@ -46,7 +49,7 @@ pub fn router(config: BrowserConfig) -> Router {
     Router::new()
         .route("/", post(open).delete(close))
         .route("/screen", get(screen))
-        .route("/input", post(input))
+        .route("/input", post(input).layer(DefaultBodyLimit::max(LARGEST_INPUT)))
         .layer(middleware::from_fn_with_state(Arc::clone(&service), authorize))
         .route("/healthz", get(async || "ok"))
         .with_state(service)

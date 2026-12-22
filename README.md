@@ -52,7 +52,7 @@ claude --mcp-config "$(curl -fsS -H "Authorization: Bearer $KEY" https://mcp.exa
 - The **dashboard** needs the password from `.env`.
 - Logins, API keys and the server list are stored encrypted. The key for that is `MCPHAVEN_SECRET` in `.env`.
 - When you complete a login, the server you started it for receives the token. Add only servers you trust, and check which site asks you to log in.
-- Local servers are other people's programs. They cannot see your logins or the files and variables of each other, but they can use the internet. Add only what you would also run on your own machine.
+- Local servers are other people's programs. They cannot see your logins, or the files and variables of each other. They do see the command lines of each other, so give them keys as variables and not as arguments, and they can use the internet. Add only what you would also run on your own machine.
 - The built-in browser forgets everything when you close it. Chromium's own sandbox does not work in a container without extra rights, so the container is the sandbox: use it to log in, not to browse.
 
 ## Settings
@@ -69,9 +69,9 @@ All of them live in `.env`. Run `docker compose up -d` after a change.
 | `MCPHAVEN_IDLE_SECONDS` | A local server stops after this long without a request. Default `1800`. |
 | `MCPHAVEN_RUNNER_MEMORY` | Memory for all local servers together. Default `1g`. |
 
-**Update:** `sh setup.sh && docker compose pull && docker compose up -d --wait`. Coming from 0.1, download `compose.yml` and `setup.sh` again first.
+**Update:** `sh setup.sh && docker compose pull && docker compose up -d --wait`. Coming from 0.1, download `compose.yml` and `setup.sh` again first. Local servers then start with fresh folders, so one with a login of its own needs it again, and the old volume `mcphaven_programs` can go.
 
-**Back up:** download a backup in the settings and keep it together with `.env`. One is useless without the other. Logins of servers whose refresh tokens change with every use have to be repeated after a restore. The state each of the last 14 days started with is also in the `data` volume, under `earlier/`. Files of local servers are in the `programs` volume and not part of the backup.
+**Back up:** download a backup in the settings and keep it together with `.env`. One is useless without the other. Logins of servers whose refresh tokens change with every use have to be repeated after a restore. The state each of the last 14 days started with is also in the `data` volume, under `earlier/`. Files of local servers are in the `homes` volume and not part of the backup.
 
 ## What it does not do
 

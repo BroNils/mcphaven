@@ -101,3 +101,14 @@ async fn a_person_logs_in_to_a_local_server_in_the_built_in_browser() {
     let (stream, ()) = future::join(call, person).await;
     assert!(stream.contains("/callback?user=raka+%401"), "{stream}");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_page_on_localhost_is_fetched_from_the_local_server() {
+    if env::var_os("MCPHAVEN_CHROMIUM").is_none() {
+        return;
+    }
+    let gateway = Gateway::start().await;
+    gateway.post("/api/browser", json!({ "url": "http://localhost:1/setup", "width": 500, "height": 400 })).await;
+    let mut screen = gateway.http.get(format!("{}/api/browser/screen", gateway.url)).send().await.unwrap();
+    wait_for(&mut screen, &mut Vec::new(), b'r', |part| String::from_utf8_lossy(part).contains("/setup")).await;
+}

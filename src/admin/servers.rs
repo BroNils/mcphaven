@@ -67,11 +67,7 @@ struct ServerView {
 }
 
 pub async fn state(State(haven): Shared) -> Json<StateView> {
-    let logins = match &haven.runner {
-        // It is asked every few seconds, so there is no need to say that it does not answer.
-        Some(runner) if haven.runner_online() => runner.logins().await.unwrap_or_default(),
-        _ => BTreeMap::new(),
-    };
+    let logins = haven.local_logins().await;
     let registry = haven.registry();
     Json(StateView {
         endpoint: haven.endpoint().into(),

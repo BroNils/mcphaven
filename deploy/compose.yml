@@ -33,7 +33,7 @@ services:
       MCPHAVEN_RUNNER_TOKEN: ${MCPHAVEN_RUNNER_TOKEN:?run setup.sh first}
       MCPHAVEN_IDLE_SECONDS: ${MCPHAVEN_IDLE_SECONDS:-1800}
     # Downloaded packages and logins of local servers.
-    volumes: ["programs:/programs"]
+    volumes: ["homes:/programs"]
     init: true
     # What it takes to give every program a user of its own, and nothing else.
     cap_drop: [ALL]
@@ -60,4 +60,4 @@ services:
 
 volumes:
   data:
-  programs:
+  homes:

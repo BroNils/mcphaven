@@ -79,7 +79,8 @@ impl Process {
         let (has_ended, ended) = watch::channel(false);
         tokio::spawn(write(stdin, lines));
         let reader = tokio::spawn(read(stdout, Arc::clone(&link)));
-        tokio::spawn(supervise(child, reader, quit_requested, has_ended, Arc::clone(&link)));
+        let owner = (home.clone(), Arc::clone(program));
+        tokio::spawn(supervise(child, reader, quit_requested, has_ended, Arc::clone(&link), owner));
 
         let mut process = Self { greeting: None, link, quit, ended };
         match time::timeout(PATIENCE, process.greet()).await {
@@ -249,13 +250,14 @@ fn command(definition: &Definition, home: &Home, open: &str) -> Command {
     // Not the runner's token. In the container, a user of its own keeps the program from looking it up elsewhere.
     let passed_on = env::vars_os().filter(|(name, _)| {
         let name = name.to_string_lossy();
-        ["PATH", "LANG", "TMPDIR"].contains(&&*name) || name.starts_with("npm_config_") || name.starts_with("UV_")
+        ["PATH", "LANG"].contains(&&*name) || name.starts_with("npm_config_") || name.starts_with("UV_")
     });
     command
         .args(&definition.args)
         .env_clear()
         .envs(passed_on)
         .env("HOME", &home.path)
+        .env("TMPDIR", home.path.join("tmp"))
         .env(login::VARIABLE, open)
         // For programs that bring an `xdg-open` of their own, which looks here.
         .env("BROWSER", "xdg-open")
@@ -311,6 +313,7 @@ async fn supervise(
     mut quit: watch::Receiver<bool>,
     ended: watch::Sender<bool>,
     link: Arc<Link>,
+    (home, program): (Home, Arc<Program>),
 ) {
     let group = child.id().and_then(|id| Pid::from_raw(id.try_into().ok()?));
     let signal = |signal| group.map(|group| kill_process_group(group, signal));
@@ -326,6 +329,9 @@ async fn supervise(
     // Whatever is left of the group ignored the polite request, or was left behind by its parent.
     signal(Signal::KILL);
     let _ = child.wait().await;
+    home.end_everything().await;
+    // Nobody waits for the answer any more.
+    program.set_login(None);
     // The last answers may still be in the pipe.
     if !reader.is_finished() {
         let _ = time::timeout(Duration::from_secs(1), reader).await;

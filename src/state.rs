@@ -1,4 +1,5 @@
 use std::{
+    collections::BTreeMap,
     mem,
     sync::{
         Arc,
@@ -36,6 +37,8 @@ pub struct Haven {
     registry: ArcSwap<Registry>,
     store: Arc<Mutex<Store>>,
     runner_online: AtomicBool,
+    /// What the runner last said about local servers that want a login.
+    local_logins: ArcSwap<BTreeMap<String, String>>,
 }
 
 impl Haven {
@@ -58,6 +61,7 @@ impl Haven {
             registry: ArcSwap::from_pointee(registry),
             store: Arc::new(Mutex::new(store)),
             runner_online: AtomicBool::new(false),
+            local_logins: ArcSwap::default(),
             http,
             config,
         }))
@@ -80,6 +84,17 @@ impl Haven {
     /// The whole state for safekeeping, encrypted like the file on disk.
     pub async fn backup(&self) -> anyhow::Result<Vec<u8>> {
         self.store.lock().await.seal(&self.registry.load_full())
+    }
+
+    /// Login pages of local servers by the server's name. When the runner is slow to answer, the last ones count: the
+    /// person may be in the middle of such a login.
+    pub async fn local_logins(&self) -> Arc<BTreeMap<String, String>> {
+        if let Some(runner) = self.runner.as_ref().filter(|_| self.runner_online())
+            && let Ok(logins) = runner.logins().await
+        {
+            self.local_logins.store(Arc::new(logins));
+        }
+        self.local_logins.load_full()
     }
 
     pub fn runner_online(&self) -> bool {
@@ -123,6 +138,7 @@ impl Haven {
     ) -> anyhow::Result<()> {
         let store = Arc::clone(&self.store).lock_owned().await;
         server.live.set_needs_login(false);
+        server.live.login_reported.store(0, Ordering::Relaxed);
         server.live.credentials.store(credentials);
         let registry = self.registry.load_full();
         task::spawn_blocking(move || store.save(&registry)).await?.context("cannot save the state")

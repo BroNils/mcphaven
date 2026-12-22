@@ -20,7 +20,7 @@ use axum::{
     routing::{any, get, post, put},
 };
 
-use crate::state::Haven;
+use crate::{browser::LARGEST_INPUT, state::Haven};
 
 pub fn router(haven: &Arc<Haven>) -> Router<Arc<Haven>> {
     Router::new()
@@ -39,9 +39,9 @@ pub fn router(haven: &Arc<Haven>) -> Router<Arc<Haven>> {
         .route("/servers/{name}/login", post(servers::login).delete(servers::logout))
         .route("/servers/{name}/log", get(servers::log))
         .route("/servers/{name}/restart", post(servers::restart))
-        .route("/servers/{name}/local", post(login::local).delete(login::done))
+        .route("/servers/{name}/local", post(login::local).delete(login::done).layer(DefaultBodyLimit::max(LARGEST_INPUT)))
         .route("/browser", any(login::browser))
-        .route("/browser/{path}", any(login::browser))
+        .route("/browser/{path}", any(login::browser).layer(DefaultBodyLimit::max(LARGEST_INPUT)))
         .route_layer(middleware::from_fn_with_state(Arc::clone(haven), session::required))
         // Open to everyone, so it reads no more than a password.
         .route("/session", post(session::open).delete(session::close).layer(DefaultBodyLimit::max(4096)))

@@ -82,7 +82,7 @@ impl RunnerClient {
 
     /// Pages on which programs want the person to log in, by the program's name.
     pub async fn logins(&self) -> anyhow::Result<BTreeMap<String, String>> {
-        let request = self.http.get(self.url.join("logins")?).timeout(Duration::from_secs(3));
+        let request = self.http.get(self.url.join("logins")?).timeout(Duration::from_secs(2));
         Ok(self.send(request).await?.json().await?)
     }
 

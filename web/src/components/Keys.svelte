@@ -7,26 +7,33 @@
 
   const { keys, servers }: Pick<HavenState, 'keys' | 'servers'> = $props();
 
-  /** The key whose servers are being chosen, a new one, or none. */
-  let editing = $state.raw<Key | 'new'>();
+  /** Name of the key being changed. The keys themselves are replaced with every update. */
+  let editing = $state<string>();
+  let adding = $state(false);
   let name = $state('');
   let limited = $state(false);
   let chosen = $state<string[]>([]);
   let busy = $state(false);
 
-  function edit(key: Key | 'new') {
-    editing = key;
-    name = key === 'new' ? '' : key.name;
-    limited = key !== 'new' && key.servers !== null;
-    chosen = key === 'new' ? [] : (key.servers ?? []);
+  function edit(key?: Key) {
+    editing = key?.name;
+    adding = !key;
+    name = key?.name ?? '';
+    limited = !!key?.servers;
+    chosen = key?.servers ?? [];
+  }
+
+  function stop() {
+    editing = undefined;
+    adding = false;
   }
 
   async function save(event: SubmitEvent) {
     event.preventDefault();
     busy = true;
     const wanted = { name, servers: limited ? chosen : null };
-    const key = editing;
-    if (key && (await haven.act(() => (key === 'new' ? api.addKey(wanted) : api.editKey(key.name, wanted))))) editing = undefined;
+    const old = editing;
+    if (await haven.act(() => (old === undefined ? api.addKey(wanted) : api.editKey(old, wanted)))) stop();
     busy = false;
   }
 
@@ -55,8 +62,8 @@
       {/if}
     </fieldset>
     <div class="actions">
-      <button class="button primary" disabled={busy}>{editing === 'new' ? text.addKey : text.save}</button>
-      <button type="button" class="button" onclick={() => (editing = undefined)}>{text.cancel}</button>
+      <button class="button primary" disabled={busy}>{adding ? text.addKey : text.save}</button>
+      <button type="button" class="button" onclick={stop}>{text.cancel}</button>
     </div>
   </form>
 {/snippet}
@@ -72,7 +79,7 @@
           <span class="soft">{opens(key)}</span>
           <span class="soft">{text.lastUsed}: {key.last_used === null ? text.never : ago(key.last_used)}</span>
         </div>
-        {#if editing === key}
+        {#if editing === key.name}
           {@render form()}
         {:else}
           <Copyable label="{text.keys}: {key.name}" value={key.secret} secret={key.secret} />
@@ -85,10 +92,10 @@
       </li>
     {/each}
   </ul>
-  {#if editing === 'new'}
+  {#if adding}
     {@render form()}
   {:else}
-    <button class="button" onclick={() => edit('new')}>{text.addKey}</button>
+    <button class="button" onclick={() => edit()}>{text.addKey}</button>
   {/if}
 </section>
 

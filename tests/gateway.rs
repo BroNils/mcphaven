@@ -180,9 +180,62 @@ async fn hidden_tools_are_neither_listed_nor_called() {
         assert!(list.contains(r#""name":"a""#) && !list.contains(r#""name":"b""#), "{list}");
         let refused = ask(json!({ "jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": { "name": "b" } })).await;
         assert!(refused.contains("Unknown tool: b"), "{refused}");
+        // What the gateway cannot read could still mean something to the server.
+        let odd = gateway
+            .http
+            .post(&address)
+            .body("\u{feff}{\"method\":\"tools/call\",\"params\":{\"name\":\"b\"}}")
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(odd.status(), StatusCode::BAD_REQUEST);
         let probe = &gateway.checked(name).await["probe"]["tools"];
         assert_eq!(probe.as_array().unwrap().len(), 2, "the dashboard still shows it, to bring it back");
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn two_accounts_at_one_address_stay_apart_in_a_restore() {
+    use base64::{Engine, engine::general_purpose::STANDARD};
+    let (gateway, guarded) = (Gateway::start().await, Guarded::start().await);
+    for name in ["work", "alt"] {
+        gateway.add(name, json!({ "kind": "http", "url": guarded.url })).await;
+        gateway.log_in(name).await;
+    }
+    let backup = gateway.http.get(format!("{}/api/backup", gateway.url)).send().await.unwrap().bytes().await.unwrap();
+    gateway.post("/api/restore", json!({ "file": STANDARD.encode(backup) })).await;
+    let token = async |name: &str| {
+        gateway.http.post(gateway.address(name).await).json(&echo("x")).send().await.unwrap();
+        guarded.state.seen.lock().unwrap().last().unwrap()["authorization"].clone()
+    };
+    assert_eq!(
+        (token("work").await, token("alt").await),
+        ("Bearer access-0".parse().unwrap(), "Bearer access-1".parse().unwrap())
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_changes_its_mind_does_not_cause_a_flood_of_messages() {
+    let gateway = Gateway::start().await;
+    let count = Arc::new(AtomicU32::new(0));
+    let backend = listen(|_| {
+        let count = Arc::clone(&count);
+        let fickle = axum::routing::post(async |Json(message): Json<Value>| support::answer(&message));
+        Router::new()
+            .route("/mcp", fickle.get(async || StatusCode::UNAUTHORIZED))
+            .route("/phone", any(async move || count.fetch_add(1, Ordering::SeqCst).to_string()))
+    })
+    .await;
+    gateway.put("/api/notify", json!({ "url": format!("http://{backend}/phone") })).await;
+    gateway.add("fickle", json!({ "kind": "http", "url": format!("http://{backend}/mcp") })).await;
+    gateway.checked("fickle").await;
+    let address = gateway.address("fickle").await;
+    for _ in 0..5 {
+        gateway.http.get(&address).send().await.unwrap();
+        gateway.http.post(&address).json(&echo("x")).send().await.unwrap();
+    }
+    time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(count.load(Ordering::SeqCst), 2, "the test message and one about the login");
 }
 
 #[tokio::test(flavor = "multi_thread")]

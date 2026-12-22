@@ -31,12 +31,16 @@ pub fn page(text: &str) -> Option<Url> {
 
 /// Many programs only print the page. This finds it in a line of their output.
 pub fn page_in(line: &str) -> Option<Url> {
-    const WORDS: [&str; 7] = ["auth", "login", "log in", "sign in", "signin", "consent", "device"];
+    const WORDS: [&str; 9] =
+        ["auth", "oauth", "oauth2", "authorize", "authenticate", "authentication", "login", "signin", "consent"];
     let start = line.find("https://")?;
     let end = line[start..].find(|c: char| c.is_whitespace() || "\"'<>`\u{1b}".contains(c)).map_or(line.len(), |end| start + end);
     let lower = line.to_lowercase();
     let page = page(line[start..end].trim_end_matches(['.', ',', ')', ']']))?;
-    WORDS.iter().any(|word| lower.contains(word)).then_some(page)
+    let words: Vec<_> = lower.split(|c: char| !c.is_alphanumeric()).filter(|word| !word.is_empty()).collect();
+    let is_login =
+        words.iter().any(|word| WORDS.contains(word)) || words.windows(2).any(|two| matches!(two, ["log" | "sign", "in"]));
+    is_login.then_some(page)
 }
 
 /// Makes a request to a page that a program offers on `localhost`.
@@ -77,6 +81,7 @@ mod tests {
         assert_eq!(found("Please authorize: \u{1b}[4mhttps://a.example/x?y=1\u{1b}[0m"), Some("https://a.example/x?y=1".into()));
         assert_eq!(found("Open (https://a.example/device), then log in."), Some("https://a.example/device".into()));
         assert_eq!(found("Documentation: https://a.example/docs"), None);
+        assert_eq!(found("Warning: https://a.example/issues/1, reported by the author"), None);
         assert_eq!(found("Login required"), None);
     }
 }

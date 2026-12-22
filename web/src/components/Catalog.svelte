@@ -24,7 +24,7 @@
 <section>
   <h2>{text.catalog}</h2>
   <form role="search" onsubmit={search}>
-    <input type="search" required minlength="2" aria-label={text.catalogSearch} placeholder={text.catalogSearch} bind:value={words} />
+    <input type="search" required minlength="3" aria-label={text.catalogSearch} placeholder={text.catalogSearch} bind:value={words} />
     <button class="button" disabled={busy}>{busy ? text.searching : text.search}</button>
   </form>
   <p class="soft">{text.catalogNote}</p>

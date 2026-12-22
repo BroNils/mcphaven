@@ -4,6 +4,7 @@
   import { goTo, haven, serverPath, statusOf } from '../lib/haven.svelte';
   import { addressWithKey, claudeCommand, opens } from '../lib/snippets';
   import { ago, duration, number, text } from '../lib/text';
+  import Browser from './Browser.svelte';
   import Confirm from './Confirm.svelte';
   import Copyable from './Copyable.svelte';
   import Failures from './Failures.svelte';
@@ -26,6 +27,8 @@
   let form = $state.raw(ServerForm.fromServer(server));
   let busy = $state('');
   let saved = $state(false);
+  /** The login page that is open in the built-in browser. */
+  let looking = $state('');
 
   async function run(label: string, action: () => Promise<unknown>) {
     busy = label;
@@ -96,7 +99,18 @@
 </header>
 
 {#if server.login_page && server.enabled}
-  <Login {name} page={server.login_page} hasBrowser={has_browser} />
+  <Login {name} page={server.login_page} hasBrowser={has_browser} look={() => (looking = server.login_page ?? '')} />
+{/if}
+<!-- Stays until the person closes it, whatever the server says in the meantime. -->
+{#if looking}
+  <Browser
+    {name}
+    page={looking}
+    onclose={() => {
+      looking = '';
+      void haven.act(() => api.loginDone(name));
+    }}
+  />
 {/if}
 
 {#if status !== 'off' && key}

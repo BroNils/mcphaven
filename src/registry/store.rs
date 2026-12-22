@@ -27,7 +27,16 @@ impl Store {
         fs::create_dir_all(folder).with_context(|| format!("cannot create {}", folder.display()))?;
         let store = Self { path: folder.join("haven.bin"), cipher: XChaCha20Poly1305::new(&Sha256::digest(secret)) };
         let registry = match fs::read(&store.path) {
-            Ok(sealed) => store.unseal(&sealed)?,
+            Ok(sealed) => {
+                let snapshot = store.unseal(&sealed)?;
+                let is_old = snapshot.key.is_some();
+                let registry = snapshot.into();
+                // Reading an old file makes up what it does not contain, and that has to stay the same from now on.
+                if is_old {
+                    store.save(&registry)?;
+                }
+                registry
+            }
             Err(error) if error.kind() == ErrorKind::NotFound => {
                 let registry = Registry::empty();
                 store.save(&registry)?;
@@ -41,7 +50,10 @@ impl Store {
     /// Replaces the file in one step, so a crash leaves either the old state or the new one.
     pub fn save(&self, registry: &Registry) -> anyhow::Result<()> {
         let sealed = self.seal(registry)?;
-        self.keep_yesterday()?;
+        // A copy for a rare day must not stand in the way of saving a login now.
+        if let Err(error) = self.keep_yesterday() {
+            tracing::warn!("cannot keep a copy of the earlier state: {error:#}");
+        }
         let draft = self.path.with_extension("new");
         let mut file = OpenOptions::new().write(true).create(true).truncate(true).mode(0o600).open(&draft)?;
         file.write_all(&sealed)?;
@@ -60,7 +72,7 @@ impl Store {
         }
         fs::create_dir_all(&folder)?;
         // The file itself is never written to, only replaced, so a second name for it is as good as a copy.
-        fs::hard_link(&self.path, &copy)?;
+        fs::hard_link(&self.path, &copy).or_else(|_| fs::copy(&self.path, &copy).map(drop))?;
         let mut copies: Vec<_> = fs::read_dir(&folder)?.filter_map(|entry| Some(entry.ok()?.path())).collect();
         copies.sort_unstable();
         for old in copies.iter().rev().skip(DAYS_KEPT) {
@@ -82,17 +94,16 @@ impl Store {
     /// Opens a backup, which another gateway with another secret may have written.
     pub fn open_backup(sealed: &[u8], secret: &str) -> anyhow::Result<Registry> {
         let path = PathBuf::from("the backup");
-        Self { path, cipher: XChaCha20Poly1305::new(&Sha256::digest(secret)) }.unseal(sealed)
+        Self { path, cipher: XChaCha20Poly1305::new(&Sha256::digest(secret)) }.unseal(sealed).map(Registry::from)
     }
 
-    fn unseal(&self, sealed: &[u8]) -> anyhow::Result<Registry> {
+    fn unseal(&self, sealed: &[u8]) -> anyhow::Result<super::Snapshot> {
         let path = self.path.display();
         let Some((nonce, sealed)) = sealed.split_first_chunk::<NONCE>() else { bail!("{path} is damaged") };
         let Ok(plain) = self.cipher.decrypt(&XNonce::from(*nonce), sealed) else {
             bail!("cannot decrypt {path}: MCPHAVEN_SECRET is not the one it was written with");
         };
-        let snapshot: super::Snapshot = serde_json::from_slice(&plain).with_context(|| format!("cannot parse {path}"))?;
-        Ok(snapshot.into())
+        serde_json::from_slice(&plain).with_context(|| format!("cannot parse {path}"))
     }
 }
 
@@ -129,13 +140,31 @@ mod tests {
     fn a_file_from_version_0_1_keeps_its_key() {
         let folder = tempfile::tempdir().unwrap();
         let (store, _) = Store::open(folder.path(), "secret").unwrap();
-        let old = br#"{ "key": "old-key", "servers": [{ "name": "a", "enabled": true, "kind": "http", "url": "https://a.example/" }] }"#;
+        let old =
+            br#"{ "key": "old-key", "servers": [{ "name": "a", "enabled": true, "kind": "http", "url": "https://a.example/" },
+            { "name": "b", "enabled": true, "kind": "local", "command": "npx" }] }"#;
         let nonce = [7; NONCE];
         let sealed = store.cipher.encrypt(&XNonce::from(nonce), old.as_slice()).unwrap();
         fs::write(folder.path().join("haven.bin"), [nonce.as_slice(), &sealed].concat()).unwrap();
 
         let (_, registry) = Store::open(folder.path(), "secret").unwrap();
         assert_eq!(registry.key("old-key").map(|(name, key)| (name, key.opens("a"))), Some(("default", true)));
+        let home = |registry: &Registry| match &registry.servers["b"].spec.transport {
+            Transport::Local { home, .. } => home.clone(),
+            Transport::Http { .. } => unreachable!(),
+        };
+        let (_, again) = Store::open(folder.path(), "secret").unwrap();
+        assert_eq!(home(&again), home(&registry), "a made-up folder name stays");
+    }
+
+    #[test]
+    fn saving_works_without_a_place_for_earlier_states() {
+        let folder = tempfile::tempdir().unwrap();
+        let (store, mut registry) = Store::open(folder.path(), "secret").unwrap();
+        fs::write(folder.path().join("earlier"), "in the way").unwrap();
+        registry.put(example());
+        store.save(&registry).unwrap();
+        assert_eq!(Store::open(folder.path(), "secret").unwrap().1.servers.len(), 1);
     }
 
     #[test]

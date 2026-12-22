@@ -61,7 +61,8 @@ impl Gateway {
     pub async fn open(folder: TempDir, idle: Duration) -> Self {
         let programs_dir = folder.path().join("programs");
         let runner =
-            listen(|listen| runner::router(RunnerConfig { listen, token: RUNNER_TOKEN.into(), idle, programs_dir }).0).await;
+            listen(|listen| runner::router(RunnerConfig { listen, token: RUNNER_TOKEN.into(), idle, programs_dir }).unwrap().0)
+                .await;
         let browser = match env::var_os("MCPHAVEN_CHROMIUM") {
             Some(chromium) => {
                 let config = |listen| BrowserConfig { listen, token: BROWSER_TOKEN.into(), chromium: chromium.into() };

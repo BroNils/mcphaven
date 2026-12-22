@@ -83,9 +83,11 @@ async fn serve(
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     let mut request_headers = headers::from_client(request_headers);
-    let verdict = tools::judge(&server, &request_body);
-    if let Verdict::Refuse(answer) = verdict {
-        return Json(answer).into_response();
+    let verdict = tools::judge(&server, &method, &request_body);
+    match verdict {
+        Verdict::Refuse(answer) => return Json(answer).into_response(),
+        Verdict::Unreadable => return (StatusCode::BAD_REQUEST, "expected JSON").into_response(),
+        Verdict::Pass | Verdict::Filter => {}
     }
     let filters = matches!(verdict, Verdict::Filter);
     if filters {

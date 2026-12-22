@@ -67,12 +67,23 @@ impl Registry {
     /// Takes over the logins of servers that are the same in both. Refresh tokens change with every use, so those in a
     /// backup are likely spent.
     pub fn keep_logins_of(&mut self, current: &Self) {
-        for server in self.servers.values_mut() {
-            let same = current.servers.values().find(|other| other.has_same_target(&server.spec));
-            if let Some(same) = same.filter(|same| same.live.credentials.load().is_some()) {
-                *server = Arc::new(Server { spec: server.spec.clone(), live: Arc::clone(&same.live) });
+        let alone = |registry: &Self, spec: &ServerSpec| {
+            registry.servers.values().filter(|other| other.has_same_target(spec)).count() == 1
+        };
+        let mut kept = Vec::new();
+        for (name, server) in &self.servers {
+            let namesake = current.servers.get(name).filter(|other| other.has_same_target(&server.spec));
+            // One address can stand for several accounts. A server that was renamed is recognized only if it cannot be
+            // mistaken for another one.
+            let renamed = || {
+                let mut others = current.servers.values().filter(|other| other.has_same_target(&server.spec));
+                others.next().filter(|_| alone(self, &server.spec) && alone(current, &server.spec))
+            };
+            if let Some(same) = namesake.or_else(renamed).filter(|same| same.live.credentials.load().is_some()) {
+                kept.push(Arc::new(Server { spec: server.spec.clone(), live: Arc::clone(&same.live) }));
             }
         }
+        self.servers.extend(kept.into_iter().map(|server| (server.spec.name.clone(), server)));
     }
 
     fn snapshot(&self) -> Snapshot {

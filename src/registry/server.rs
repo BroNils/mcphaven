@@ -1,6 +1,6 @@
 use std::sync::{
     Arc,
-    atomic::{AtomicBool, AtomicU32, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
 use arc_swap::ArcSwapOption;
@@ -30,6 +30,8 @@ pub struct Live {
     pub failed_checks: AtomicU32,
     pub probe: ArcSwapOption<Probe>,
     needs_login: AtomicBool,
+    /// When the person was last told that the login ended. Zero after a new login.
+    pub login_reported: AtomicU64,
 }
 
 impl Live {

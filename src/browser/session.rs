@@ -134,7 +134,11 @@ impl Session {
         );
         driver.send(None, "Target.setDiscoverTargets", &json!({ "discover": true }));
         driver.send(None, "Browser.setDownloadBehavior", &json!({ "behavior": "deny" }));
-        driver.send(None, "Target.createTarget", &json!({ "url": page, "width": driver.size.0, "height": driver.size.1 }));
+        driver.send(
+            None,
+            "Target.createTarget",
+            &json!({ "url": "about:blank", "width": driver.size.0, "height": driver.size.1 }),
+        );
         let begun = time::timeout(Duration::from_secs(20), async {
             while driver.pages.is_empty() {
                 match chromium.messages.recv().await {
@@ -145,6 +149,8 @@ impl Session {
             true
         });
         ensure!(begun.await.unwrap_or(false), "Chromium quit or did not open a page");
+        // Only now, because the page itself may be one on `localhost`.
+        driver.page("Page.navigate", &json!({ "url": page }));
         tokio::spawn(driver.run(chromium, received, seen.clone()));
         Ok(Self { inputs, pictures: seen_pictures, state: seen_state, requests, seen })
     }

@@ -26,6 +26,8 @@ EOF
   echo "Created .env. The dashboard password is: $password"
 fi
 
+# A file that was edited by hand may lack the last line break.
+[ -z "$(tail -c 1 .env)" ] || echo >> .env
 for name in MCPHAVEN_RUNNER_TOKEN MCPHAVEN_BROWSER_TOKEN; do
   grep -q "^$name=" .env || echo "$name=$(random 32)" >> .env
 done

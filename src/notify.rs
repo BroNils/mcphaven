@@ -9,16 +9,24 @@ use anyhow::{Context, bail};
 use serde_json::json;
 use url::Url;
 
-use crate::{registry::Server, state::Haven};
+use crate::{registry::Server, state::Haven, util};
 
 /// One failed check can be a hiccup. The second one comes minutes later.
 const WORTH_A_MESSAGE: u32 = 2;
+/// Seconds until the same server may ask for a login again.
+const SILENCE: u64 = 12 * 60 * 60;
+/// Discord takes no more than 2,000 characters.
+const LONGEST_MESSAGE: usize = 1500;
 
 /// Marks a server as in need of a login, and says so if it had been working until now.
 pub fn login_ended(haven: &Arc<Haven>, server: &Server) {
     let had_worked =
         server.live.credentials.load().is_some() || server.live.probe.load().as_ref().is_some_and(|probe| !probe.has_failed());
-    if !server.live.set_needs_login(true) && had_worked {
+    // Some servers accept one request and refuse the next, and nobody wants a message each time.
+    let reported = &server.live.login_reported;
+    let is_news = reported.load(Ordering::Relaxed) + SILENCE < util::now();
+    if !server.live.set_needs_login(true) && had_worked && is_news {
+        reported.store(util::now(), Ordering::Relaxed);
         let address = haven.config.public_url.join(&format!("#/server/{}", server.spec.name));
         let address = address.map(String::from).unwrap_or_default();
         send_later(haven, format!("“{}” needs a new login: {address}", server.spec.name));
@@ -57,11 +65,12 @@ fn send_later(haven: &Arc<Haven>, message: String) {
 /// Posts a message in the form the service behind the address expects.
 pub async fn send(haven: &Haven, target: &Url, message: &str) -> anyhow::Result<()> {
     let host = target.host_str().unwrap_or_default();
+    let message: String = message.chars().take(LONGEST_MESSAGE).collect();
     let request = haven.http.post(target.clone()).timeout(Duration::from_secs(10));
     let request = match host {
         "discord.com" | "discordapp.com" => request.json(&json!({ "content": message })),
         "hooks.slack.com" | "api.telegram.org" => request.json(&json!({ "text": message })),
-        _ if host.starts_with("ntfy.") => request.header("Title", "mcphaven").body(message.to_owned()),
+        _ if host.starts_with("ntfy.") => request.header("Title", "mcphaven").body(message),
         _ => request.json(&json!({ "source": "mcphaven", "text": message })),
     };
     // The address is a secret of its own, and errors quote it.

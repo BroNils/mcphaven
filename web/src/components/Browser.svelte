@@ -92,7 +92,8 @@
     <button class="button" aria-label={text.browserBack} onclick={() => browser.send({ kind: 'back' })}>
       <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.750" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M10 3 5 8l5 5" /></svg>
     </button>
-    <p title={shown.url}><strong>{place || text.loading}</strong> <span class="soft">{shown.title}</span></p>
+    <!-- The end of a host name says who it belongs to, so a long one is cut at the start. -->
+    <p title={shown.url}><strong><bdi>{place || text.loading}</bdi></strong><span class="soft">{shown.title}</span></p>
     <button class="button primary" bind:this={leave} onclick={onclose}>{text.loginDone}</button>
   </header>
   <div class="frame" bind:this={frame}>
@@ -159,10 +160,24 @@
   }
 
   header p {
+    display: flex;
+    gap: 0.625rem;
     max-width: none;
+  }
+
+  header p > * {
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  header strong {
+    flex: 0 1 auto;
+    direction: rtl;
+  }
+
+  header span {
+    flex: 0 100 auto;
   }
 
   header .button:first-child {

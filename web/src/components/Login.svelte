@@ -2,13 +2,17 @@
   import { api } from '../lib/api';
   import { haven } from '../lib/haven.svelte';
   import { text } from '../lib/text';
-  import Browser from './Browser.svelte';
 
   // A local server cannot open a page on the person's screen. It can be opened here, or in the browser the person
   // already uses. That one ends on an address on `localhost`, which means the server's container and not their computer.
-  const { name, page, hasBrowser }: { name: string; page: string; hasBrowser: boolean } = $props();
+  interface Props {
+    name: string;
+    page: string;
+    hasBrowser: boolean;
+    look: () => void;
+  }
+  const { name, page, hasBrowser, look }: Props = $props();
   let returned = $state('');
-  let looking = $state(false);
   let busy = $state(false);
   const host = $derived(new URL(page).host);
 
@@ -32,7 +36,7 @@
   <p>{text.localLoginText(host)}</p>
   <div class="actions">
     {#if hasBrowser}
-      <button class="button primary" onclick={() => (looking = true)}>{text.logInHere}</button>
+      <button class="button primary" onclick={look}>{text.logInHere}</button>
     {/if}
     <a class={['button', !hasBrowser && 'primary']} href={page} target="_blank" rel="noreferrer">{text.logInMyBrowser}</a>
     <button class="button" onclick={done}>{text.loginDone}</button>
@@ -46,17 +50,6 @@
     <button class="button" disabled={busy}>{text.returnSend}</button>
   </form>
 </section>
-
-{#if looking}
-  <Browser
-    {name}
-    {page}
-    onclose={() => {
-      looking = false;
-      void done();
-    }}
-  />
-{/if}
 
 <style>
   section,
