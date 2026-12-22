@@ -62,7 +62,7 @@ All of them live in `.env`. Run `docker compose up -d` after a change.
 | Variable | Meaning |
 | --- | --- |
 | `MCPHAVEN_PUBLIC_URL` | Address of the gateway. Login servers send people back to it. |
-| `MCPHAVEN_PASSWORD` | Dashboard password, at least 12 characters. |
+| `MCPHAVEN_PASSWORD` | Dashboard password, at least 8 characters. Guessing is slowed down, but take 12 or more that nobody would guess. |
 | `MCPHAVEN_SECRET` | Encrypts the saved data. Changing it makes that data unreadable. |
 | `MCPHAVEN_PORT` | Local port for the reverse proxy. Default `3220`. |
 | `MCPHAVEN_VERSION` | Image version. Default `latest`. |

@@ -19,6 +19,9 @@ const LAST_RENEWAL: Duration = Duration::from_secs(22);
 pub async fn run(config: ServeConfig) -> anyhow::Result<()> {
     let listener = TcpListener::bind(config.listen).await?;
     tracing::info!("listening on {}, reachable at {}", config.listen, config.public_url);
+    if config.has_short_password() {
+        tracing::warn!("the dashboard password is short; 12 characters or more are much harder to guess");
+    }
     let haven = Haven::open(config)?;
     tokio::spawn(oauth::keep_alive(Arc::clone(&haven)));
     tokio::spawn(admin::look_after(Arc::clone(&haven)));

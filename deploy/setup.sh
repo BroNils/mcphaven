@@ -18,7 +18,7 @@ if [ ! -e .env ]; then
 MCPHAVEN_PUBLIC_URL=$1
 # Encrypts the saved logins. Keep a copy: without it they are lost.
 MCPHAVEN_SECRET=$(random 32)
-# For the dashboard. At least 12 characters. Changing it signs everyone out.
+# For the dashboard. At least 8 characters, better 12 or more. Changing it signs everyone out.
 MCPHAVEN_PASSWORD=$password
 # Between the containers.
 EOF

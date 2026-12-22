@@ -39,7 +39,7 @@ pub struct ServeConfig {
     /// Encrypts the state file. Losing it means logging in to every server again.
     #[arg(long, env = "MCPHAVEN_SECRET", hide_env_values = true, value_parser = long_enough::<32>)]
     pub secret: String,
-    #[arg(long, env = "MCPHAVEN_PASSWORD", hide_env_values = true, value_parser = long_enough::<12>)]
+    #[arg(long, env = "MCPHAVEN_PASSWORD", hide_env_values = true, value_parser = long_enough::<8>)]
     pub password: String,
     /// Address of `mcphaven runner`. Without it only HTTP servers can be added.
     #[arg(long, env = "MCPHAVEN_RUNNER_URL", requires = "runner_token")]
@@ -81,6 +81,13 @@ pub struct RunnerConfig {
     pub programs_dir: PathBuf,
 }
 
+impl ServeConfig {
+    /// Allowed, because it is the owner's decision, but worth a word.
+    pub fn has_short_password(&self) -> bool {
+        self.password.chars().count() < 12
+    }
+}
+
 fn long_enough<const MIN: usize>(value: &str) -> Result<String, String> {
     if value.len() < MIN {
         return Err(format!("must be at least {MIN} characters"));
@@ -90,4 +97,22 @@ fn long_enough<const MIN: usize>(value: &str) -> Result<String, String> {
 
 fn seconds(value: &str) -> Result<Duration, String> {
     value.parse().map(Duration::from_secs).map_err(|error| format!("{error}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_passwords_are_noted_and_very_short_ones_refused() {
+        let read = |password: &str| {
+            let secret = "s".repeat(32);
+            let words = ["mcphaven", "serve", "--public-url", "https://a.example", "--secret", &secret, "--password", password];
+            match Cli::try_parse_from(words).ok()?.command {
+                Command::Serve(config) => Some(config.has_short_password()),
+                _ => None,
+            }
+        };
+        assert_eq!([read("1234567"), read("1234567890"), read("123456789012")], [None, Some(true), Some(false)]);
+    }
 }
