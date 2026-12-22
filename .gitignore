@@ -1,7 +1,6 @@
 /target
 /web/node_modules
-/web/dist/*
-!/web/dist/.gitkeep
+/web/dist
 /data
 .env
 *.log

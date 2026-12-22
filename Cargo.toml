@@ -2,7 +2,7 @@
 name = "mcphaven"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.90"
+rust-version = "1.98"
 description = "One self-hosted address for all your MCP servers: it holds the logins, you point every client at it."
 license = "MIT"
 repository = "https://github.com/BroNils/mcphaven"
@@ -26,7 +26,7 @@ mimalloc = { version = "0.1.52", default-features = false }
 reqwest = { version = "0.13.5", default-features = false, features = ["charset", "form", "http2", "json", "rustls", "stream"] }
 rust-embed = { version = "8.14.0", features = ["interpolate-folder-path"] }
 rustix = { version = "1", features = ["process"] }
-serde = { version = "1.0.230", features = ["derive"] }
+serde = { version = "1.0.230", features = ["derive", "rc"] }
 serde_json = "1.0.157"
 sha2 = "0.11.3"
 shlex = "2"

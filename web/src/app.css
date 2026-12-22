@@ -1,0 +1,213 @@
+:root {
+  color-scheme: light dark;
+  --ground: light-dark(oklch(0.977 0.006 200), oklch(0.205 0.018 205));
+  --raised: light-dark(oklch(1 0 0), oklch(0.245 0.02 205));
+  --sunken: light-dark(oklch(0.945 0.012 200), oklch(0.17 0.017 205));
+  --ink: light-dark(oklch(0.27 0.035 210), oklch(0.93 0.012 195));
+  --ink-soft: light-dark(oklch(0.48 0.03 208), oklch(0.74 0.022 198));
+  --line: light-dark(oklch(0.875 0.016 200), oklch(0.345 0.024 205));
+  --line-strong: light-dark(oklch(0.62 0.028 205), oklch(0.56 0.028 200));
+
+  --quay: oklch(0.315 0.052 205);
+  --quay-raised: oklch(0.385 0.056 205);
+  --quay-ink: oklch(0.96 0.012 190);
+  --quay-soft: oklch(0.8 0.03 195);
+
+  --action: light-dark(oklch(0.52 0.165 38), oklch(0.75 0.145 48));
+  --action-hover: light-dark(oklch(0.46 0.155 38), oklch(0.81 0.125 52));
+  --on-action: light-dark(oklch(1 0 0), oklch(0.2 0.03 40));
+
+  --ready: light-dark(oklch(0.5 0.115 160), oklch(0.79 0.125 160));
+  --login: light-dark(oklch(0.54 0.115 70), oklch(0.83 0.135 80));
+  --failed: light-dark(oklch(0.52 0.19 25), oklch(0.74 0.155 22));
+  --off: var(--ink-soft);
+
+  --radius: 6px;
+  --mono: ui-monospace, 'SFMono-Regular', 'Cascadia Code', 'Consolas', monospace;
+
+  font: 400 1rem/1.5 'Schibsted Grotesk Variable', system-ui, sans-serif;
+  color: var(--ink);
+  background: var(--ground);
+  accent-color: var(--action);
+  scrollbar-color: var(--line-strong) transparent;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+body,
+h1,
+h2,
+h3,
+p,
+ul,
+dl,
+dd,
+pre,
+fieldset {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+ul {
+  list-style: none;
+}
+
+h1,
+h2,
+h3 {
+  line-height: 1.2;
+  text-wrap: balance;
+}
+
+h1 {
+  font-size: 1.75rem;
+  font-weight: 650;
+  letter-spacing: -0.015em;
+}
+
+h2 {
+  font-size: 1.125rem;
+  font-weight: 650;
+}
+
+p {
+  max-width: 68ch;
+  text-wrap: pretty;
+}
+
+button,
+input,
+textarea {
+  font: inherit;
+  color: inherit;
+}
+
+code,
+pre {
+  font-family: var(--mono);
+  font-size: 0.875rem;
+}
+
+::selection {
+  background: var(--action);
+  color: var(--on-action);
+}
+
+:focus-visible {
+  outline: 2px solid var(--action);
+  outline-offset: 2px;
+}
+
+.soft {
+  color: var(--ink-soft);
+}
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  min-height: 2.5rem;
+  padding: 0.375rem 1rem;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: transparent;
+  color: inherit;
+  font-weight: 550;
+  text-decoration: none;
+  cursor: pointer;
+  transition: background-color 120ms ease-out, border-color 120ms ease-out;
+}
+
+.button:hover {
+  background: var(--sunken);
+}
+
+.button.primary {
+  border-color: transparent;
+  background: var(--action);
+  color: var(--on-action);
+}
+
+.button.primary:hover {
+  background: var(--action-hover);
+}
+
+.button.danger {
+  border-color: var(--failed);
+  color: var(--failed);
+}
+
+.button:disabled {
+  opacity: 0.6;
+  cursor: progress;
+}
+
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.625rem;
+}
+
+.field {
+  display: grid;
+  gap: 0.25rem;
+}
+
+.field > span:first-child,
+legend {
+  font-weight: 550;
+}
+
+.field small,
+fieldset small {
+  color: var(--ink-soft);
+  font-size: 0.875rem;
+}
+
+input,
+textarea {
+  width: 100%;
+  min-height: 2.5rem;
+  padding: 0.4375rem 0.75rem;
+  border: 1px solid var(--line-strong);
+  border-radius: var(--radius);
+  background: var(--raised);
+}
+
+textarea {
+  min-height: 7.5rem;
+  resize: vertical;
+}
+
+input::placeholder,
+textarea::placeholder {
+  color: var(--ink-soft);
+  opacity: 1;
+}
+
+.code {
+  font-family: var(--mono);
+  font-size: 0.875rem;
+}
+
+@media (pointer: coarse) {
+  .button,
+  input {
+    min-height: 2.75rem;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    transition-duration: 0s !important;
+    animation-duration: 0s !important;
+  }
+}

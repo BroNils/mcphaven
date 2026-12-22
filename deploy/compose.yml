@@ -1,0 +1,42 @@
+# Settings come from .env next to this file. Create it with setup.sh.
+name: mcphaven
+
+services:
+  haven:
+    image: ghcr.io/bronils/mcphaven:${MCPHAVEN_VERSION:-latest}
+    restart: unless-stopped
+    environment:
+      MCPHAVEN_PUBLIC_URL: ${MCPHAVEN_PUBLIC_URL:?run setup.sh first}
+      MCPHAVEN_SECRET: ${MCPHAVEN_SECRET:?run setup.sh first}
+      MCPHAVEN_PASSWORD: ${MCPHAVEN_PASSWORD:?run setup.sh first}
+      MCPHAVEN_RUNNER_URL: http://runner:8081
+      MCPHAVEN_RUNNER_TOKEN: ${MCPHAVEN_RUNNER_TOKEN:?run setup.sh first}
+    # Only this machine: a reverse proxy adds HTTPS.
+    ports: ["127.0.0.1:${MCPHAVEN_PORT:-3220}:8080"]
+    volumes: ["data:/data"]
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 256m
+    logging: &logging
+      options: { max-size: 5m, max-file: "2" }
+
+  # Runs other people's code. It gets none of the gateway's secrets, and a limit on what it can use up.
+  runner:
+    image: ghcr.io/bronils/mcphaven-runner:${MCPHAVEN_VERSION:-latest}
+    restart: unless-stopped
+    environment:
+      MCPHAVEN_RUNNER_TOKEN: ${MCPHAVEN_RUNNER_TOKEN:?run setup.sh first}
+      MCPHAVEN_IDLE_SECONDS: ${MCPHAVEN_IDLE_SECONDS:-1800}
+    # Downloaded packages stay, so that servers start quickly after an update.
+    volumes: ["programs:/home/node"]
+    init: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: ${MCPHAVEN_RUNNER_MEMORY:-1g}
+    pids_limit: 512
+    logging: *logging
+
+volumes:
+  data:
+  programs:

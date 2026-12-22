@@ -159,7 +159,7 @@ async fn renew_once(haven: &Haven, server: &Server, spent: &Arc<Credentials>) ->
 
 /// Renews logins nobody has used for a while, so they are still alive when someone does.
 pub async fn keep_alive(haven: Arc<Haven>) {
-    let mut turns = time::interval(Duration::from_secs(15 * 60));
+    let mut turns = time::interval(Duration::from_mins(15));
     loop {
         turns.tick().await;
         let servers: Vec<_> = haven.registry().servers.values().cloned().collect();

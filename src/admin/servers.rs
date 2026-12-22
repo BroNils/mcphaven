@@ -248,19 +248,19 @@ pub async fn logout(State(haven): Shared, Path(name): Path<String>) -> Answer {
 pub async fn log(State(haven): Shared, Path(name): Path<String>) -> Answer<Json<Vec<String>>> {
     haven.server(&name)?;
     let Some(runner) = &haven.runner else { return Ok(Json(Vec::new())) };
-    runner.log(&name).await.map(Json).map_err(runner_problem)
+    runner.log(&name).await.map(Json).map_err(|error| runner_problem(&error))
 }
 
 pub async fn restart(State(haven): Shared, Path(name): Path<String>) -> Answer {
     let server = haven.server(&name)?;
     if let Some(runner) = &haven.runner {
-        runner.restart(&name).await.map_err(runner_problem)?;
+        runner.restart(&name).await.map_err(|error| runner_problem(&error))?;
     }
     probe::run(&haven, &server).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn runner_problem(error: anyhow::Error) -> ApiError {
+fn runner_problem(error: &anyhow::Error) -> ApiError {
     tracing::warn!("{error:#}");
     ApiError::Upstream("The runner does not answer. Check that its container is running.".into())
 }

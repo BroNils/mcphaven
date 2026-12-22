@@ -1,0 +1,40 @@
+# Two images: `haven` is the gateway with its dashboard, `runner` starts local servers and brings Node.js and uv along.
+
+FROM --platform=$BUILDPLATFORM node:26-alpine AS web
+WORKDIR /web
+RUN npm install --global pnpm@10.33.0
+COPY web/package.json web/pnpm-lock.yaml ./
+RUN pnpm install --frozen-lockfile
+COPY web .
+RUN pnpm build
+
+FROM rust:1.98-alpine AS build
+RUN apk add --no-cache build-base cmake
+WORKDIR /src
+# Dependencies change rarely, so they get a layer of their own.
+COPY Cargo.toml Cargo.lock ./
+RUN mkdir -p src web/dist && echo 'fn main() {}' > src/main.rs && touch src/lib.rs && cargo build --release --locked && rm -r src
+COPY src src
+COPY --from=web /web/dist web/dist
+RUN touch src/main.rs src/lib.rs && cargo build --release --locked && mkdir /data
+
+FROM gcr.io/distroless/static-debian13:nonroot AS haven
+COPY --from=build /src/target/release/mcphaven /mcphaven
+COPY --from=build --chown=nonroot:nonroot /data /data
+VOLUME /data
+EXPOSE 8080
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s CMD ["/mcphaven", "healthcheck", "http://127.0.0.1:8080/healthz"]
+ENTRYPOINT ["/mcphaven"]
+CMD ["serve"]
+
+FROM node:26-trixie-slim AS runner
+RUN apt-get update && apt-get install --yes --no-install-recommends ca-certificates git python3 && rm -rf /var/lib/apt/lists/*
+COPY --from=ghcr.io/astral-sh/uv:0.14.0 /uv /uvx /usr/local/bin/
+COPY --from=build /src/target/release/mcphaven /usr/local/bin/mcphaven
+ENV npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false
+USER node
+WORKDIR /home/node
+EXPOSE 8081
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s CMD ["mcphaven", "healthcheck", "http://127.0.0.1:8081/healthz"]
+ENTRYPOINT ["mcphaven"]
+CMD ["runner"]

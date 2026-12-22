@@ -107,7 +107,7 @@ pub async fn forward(
     if let Some(expired) = credentials.as_ref().filter(|credentials| credentials.is_expired()) {
         credentials = Some(oauth::renew(haven, server, expired).await?);
     }
-    let answer = send(credentials.as_ref().map(|credentials| credentials.header())).await?;
+    let answer = send(credentials.as_ref().map(|credentials| credentials.header())).await.map_err(|error| explain(&error))?;
     if answer.status() != StatusCode::UNAUTHORIZED {
         return Ok(answer);
     }
@@ -115,12 +115,23 @@ pub async fn forward(
     if let Some(rejected) = credentials.filter(|credentials| credentials.can_renew())
         && let Ok(renewed) = oauth::renew(haven, server, &rejected).await
     {
-        let answer = send(Some(renewed.header())).await?;
+        let answer = send(Some(renewed.header())).await.map_err(|error| explain(&error))?;
         server.live.set_needs_login(answer.status() == StatusCode::UNAUTHORIZED);
         return Ok(answer);
     }
     server.live.set_needs_login(true);
     Ok(answer)
+}
+
+/// The useful part of a connection error: where it happened and the innermost cause.
+fn explain(error: &reqwest::Error) -> anyhow::Error {
+    let mut cause: &dyn std::error::Error = error;
+    while let Some(deeper) = cause.source() {
+        cause = deeper;
+    }
+    let host = error.url().and_then(Url::host_str).unwrap_or("the server");
+    let step = if error.is_connect() { "cannot connect to" } else { "lost the connection to" };
+    anyhow::anyhow!("{step} {host}: {cause}")
 }
 
 fn relay(answer: reqwest::Response) -> Response {

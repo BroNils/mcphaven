@@ -215,15 +215,14 @@ async fn token(State(state): Shared, Form(form): Form<std::collections::HashMap<
     use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
     use sha2::{Digest, Sha256};
     assert!(form["resource"].ends_with("/team/mcp"));
-    let accepted = match form["grant_type"].as_str() {
-        "authorization_code" => form["code"] == URL_SAFE_NO_PAD.encode(Sha256::digest(&form["code_verifier"])),
-        _ => {
-            state.renewals.fetch_add(1, Ordering::SeqCst);
-            // Slow enough for requests that arrive together to overlap.
-            time::sleep(Duration::from_millis(100)).await;
-            let current = state.refresh.lock().unwrap().take();
-            current.as_ref() == Some(&form["refresh_token"])
-        }
+    let accepted = if form["grant_type"] == "authorization_code" {
+        form["code"] == URL_SAFE_NO_PAD.encode(Sha256::digest(&form["code_verifier"]))
+    } else {
+        state.renewals.fetch_add(1, Ordering::SeqCst);
+        // Slow enough for requests that arrive together to overlap.
+        time::sleep(Duration::from_millis(100)).await;
+        let current = state.refresh.lock().unwrap().take();
+        current.as_ref() == Some(&form["refresh_token"])
     };
     if accepted {
         Json(state.issue()).into_response()

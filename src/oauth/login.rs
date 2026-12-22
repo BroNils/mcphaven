@@ -77,6 +77,12 @@ pub async fn start(haven: &Haven, server: &Server) -> Result<Url, ApiError> {
     Ok(page)
 }
 
+#[derive(Deserialize)]
+struct Registered {
+    client_id: String,
+    client_secret: Option<String>,
+}
+
 /// Gets an identity at the login server: by pointing at our own metadata document, or by registering.
 async fn register(haven: &Haven, endpoints: &discovery::Endpoints) -> anyhow::Result<OAuthClient> {
     if endpoints.login.client_id_metadata_document_supported && haven.config.public_url.scheme() == "https" {
@@ -85,11 +91,6 @@ async fn register(haven: &Haven, endpoints: &discovery::Endpoints) -> anyhow::Re
     let Some(endpoint) = &endpoints.login.registration_endpoint else {
         bail!("this login server wants a client ID. Create one there and enter it in the server's settings");
     };
-    #[derive(Deserialize)]
-    struct Registered {
-        client_id: String,
-        client_secret: Option<String>,
-    }
     let mut metadata = client_description(haven);
     if let Some(scope) = &endpoints.scope {
         metadata["scope"] = json!(scope);

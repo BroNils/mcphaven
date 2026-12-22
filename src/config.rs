@@ -11,6 +11,7 @@ pub struct Cli {
 }
 
 #[derive(Subcommand)]
+#[allow(clippy::large_enum_variant, reason = "there is exactly one")]
 pub enum Command {
     /// Run the gateway and its dashboard.
     Serve(ServeConfig),

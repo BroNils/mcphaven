@@ -26,7 +26,7 @@ pub struct LoginServer {
 }
 
 #[derive(Deserialize)]
-struct Resource {
+struct ProtectedResource {
     resource: Option<String>,
     #[serde(default)]
     authorization_servers: Vec<Url>,
@@ -41,7 +41,7 @@ pub async fn discover(http: &Client, server: &Url) -> anyhow::Result<Endpoints> 
     let advertised =
         challenge.as_deref().and_then(|value| parameter(value, "resource_metadata")).and_then(|url| url.parse().ok());
     let places = advertised.into_iter().chain(well_known(server, "oauth-protected-resource"));
-    let resource = first::<Resource>(http, places).await;
+    let resource = first::<ProtectedResource>(http, places).await;
 
     let issuer = resource.as_ref().and_then(|resource| resource.authorization_servers.first().cloned());
     let issuer = issuer.unwrap_or_else(|| origin(server));
