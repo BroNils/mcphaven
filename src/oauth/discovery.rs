@@ -1,0 +1,164 @@
+use std::time::Duration;
+
+use anyhow::{Context, bail};
+use axum::http::{HeaderMap, StatusCode, header};
+use reqwest::Client;
+use serde::{Deserialize, de::DeserializeOwned};
+use serde_json::json;
+use url::Url;
+
+/// Everything needed to start a login for one MCP server.
+#[derive(Debug)]
+pub struct Endpoints {
+    pub resource: String,
+    pub scope: Option<String>,
+    pub login: LoginServer,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct LoginServer {
+    pub issuer: String,
+    pub authorization_endpoint: Url,
+    pub token_endpoint: Url,
+    pub registration_endpoint: Option<Url>,
+    #[serde(default)]
+    pub client_id_metadata_document_supported: bool,
+}
+
+#[derive(Deserialize)]
+struct Resource {
+    resource: Option<String>,
+    #[serde(default)]
+    authorization_servers: Vec<Url>,
+    #[serde(default)]
+    scopes_supported: Vec<String>,
+}
+
+/// Finds out where a server wants people to log in: RFC 9728 first, then the server's own origin, as servers written
+/// before that RFC expect.
+pub async fn discover(http: &Client, server: &Url) -> anyhow::Result<Endpoints> {
+    let challenge = challenge(http, server).await?;
+    let advertised =
+        challenge.as_deref().and_then(|value| parameter(value, "resource_metadata")).and_then(|url| url.parse().ok());
+    let places = advertised.into_iter().chain(well_known(server, "oauth-protected-resource"));
+    let resource = first::<Resource>(http, places).await;
+
+    let issuer = resource.as_ref().and_then(|resource| resource.authorization_servers.first().cloned());
+    let issuer = issuer.unwrap_or_else(|| origin(server));
+    let mut places = well_known(&issuer, "oauth-authorization-server");
+    places.extend(well_known(&issuer, "openid-configuration"));
+    places.push(append(&issuer, "/.well-known/openid-configuration"));
+    let login = first::<LoginServer>(http, places)
+        .await
+        .with_context(|| format!("{} does not say how to log in", issuer.host_str().unwrap_or("the server")))?;
+    if login.issuer.trim_end_matches('/') != issuer.as_str().trim_end_matches('/') {
+        bail!("{issuer} describes the login of someone else ({})", login.issuer);
+    }
+
+    let requested = challenge.as_deref().and_then(|value| parameter(value, "scope"));
+    let supported = resource.as_ref().map(|resource| resource.scopes_supported.join(" ")).filter(|scopes| !scopes.is_empty());
+    Ok(Endpoints {
+        scope: requested.or(supported),
+        resource: resource.and_then(|resource| resource.resource).unwrap_or_else(|| server.to_string()),
+        login,
+    })
+}
+
+/// The `WWW-Authenticate` header of an unauthenticated request.
+async fn challenge(http: &Client, server: &Url) -> anyhow::Result<Option<String>> {
+    let answer = http
+        .post(server.clone())
+        .timeout(Duration::from_secs(20))
+        .header(header::ACCEPT, "application/json, text/event-stream")
+        .json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" }))
+        .send()
+        .await
+        .context("cannot reach the server")?;
+    Ok(if answer.status() == StatusCode::UNAUTHORIZED { bearer_challenge(answer.headers()) } else { None })
+}
+
+fn bearer_challenge(headers: &HeaderMap) -> Option<String> {
+    let values = headers.get_all(header::WWW_AUTHENTICATE).iter().filter_map(|value| value.to_str().ok());
+    values.map(str::to_owned).find(|value| value.to_ascii_lowercase().contains("bearer"))
+}
+
+/// Reads `name="value"` or `name=value` from a challenge.
+fn parameter(challenge: &str, name: &str) -> Option<String> {
+    let start = challenge.match_indices(name).map(|(index, _)| index).find(|&index| {
+        let starts_word = challenge[..index].chars().next_back().is_none_or(|before| before == ' ' || before == ',');
+        starts_word && challenge[index + name.len()..].starts_with('=')
+    })?;
+    let value = &challenge[start + name.len() + 1..];
+    let value = match value.strip_prefix('"') {
+        Some(quoted) => quoted.split('"').next(),
+        None => value.split([',', ' ']).next(),
+    };
+    value.filter(|value| !value.is_empty()).map(str::to_owned)
+}
+
+/// Both places a document can live for an address with a path: `/.well-known/<name>/<path>` and `/.well-known/<name>`.
+fn well_known(base: &Url, name: &str) -> Vec<Url> {
+    let root = format!("/.well-known/{name}");
+    let path = base.path().trim_end_matches('/');
+    let mut places = vec![at(base, &format!("{root}{path}"))];
+    if !path.is_empty() {
+        places.push(at(base, &root));
+    }
+    places
+}
+
+fn append(base: &Url, suffix: &str) -> Url {
+    at(base, &format!("{}{suffix}", base.path().trim_end_matches('/')))
+}
+
+fn origin(url: &Url) -> Url {
+    at(url, "/")
+}
+
+fn at(base: &Url, path: &str) -> Url {
+    let mut url = base.clone();
+    url.set_path(path);
+    url.set_query(None);
+    url.set_fragment(None);
+    url
+}
+
+/// The first place that answers with the expected document.
+async fn first<T: DeserializeOwned>(http: &Client, places: impl IntoIterator<Item = Url>) -> Option<T> {
+    for place in places {
+        let request = http.get(place).timeout(Duration::from_secs(15)).header(header::ACCEPT, "application/json");
+        if let Ok(answer) = request.send().await
+            && answer.status().is_success()
+            && let Ok(document) = answer.json().await
+        {
+            return Some(document);
+        }
+    }
+    None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn challenge_parameters_are_read_with_and_without_quotes() {
+        let challenge = r#"Bearer error="invalid_token", resource_metadata="https://a.example/x", scope=mcp"#;
+        assert_eq!(parameter(challenge, "resource_metadata").as_deref(), Some("https://a.example/x"));
+        assert_eq!(parameter(challenge, "scope").as_deref(), Some("mcp"));
+        assert_eq!(parameter(challenge, "realm"), None);
+        assert_eq!(parameter(r#"Bearer x_scope="no""#, "scope"), None);
+    }
+
+    #[test]
+    fn documents_are_looked_for_with_and_without_the_path() {
+        let places = well_known(&"https://a.example/team/mcp?x=1".parse().unwrap(), "oauth-protected-resource");
+        let places: Vec<_> = places.iter().map(Url::as_str).collect();
+        let expected = [
+            "https://a.example/.well-known/oauth-protected-resource/team/mcp",
+            "https://a.example/.well-known/oauth-protected-resource",
+        ];
+        assert_eq!(places, expected);
+        assert_eq!(well_known(&"https://a.example/".parse().unwrap(), "x").len(), 1);
+    }
+}
