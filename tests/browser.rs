@@ -12,6 +12,7 @@ use tokio::time;
 
 /// Reads the parts of the screen until one of the given kind satisfies the condition.
 async fn wait_for(answer: &mut reqwest::Response, buffer: &mut Vec<u8>, kind: u8, wanted: impl Fn(&[u8]) -> bool) -> Vec<u8> {
+    let mut seen = Vec::new();
     let read = async {
         loop {
             while buffer.len() >= 5 {
@@ -24,11 +25,14 @@ async fn wait_for(answer: &mut reqwest::Response, buffer: &mut Vec<u8>, kind: u8
                 if part[0] == kind && wanted(&part[5..]) {
                     return part[5..].to_vec();
                 }
+                let content = if part[0] == b'p' { "picture".into() } else { String::from_utf8_lossy(&part[5..]).into_owned() };
+                seen.push(content);
             }
             buffer.extend_from_slice(&answer.chunk().await.unwrap().expect("the browser is still there"));
         }
     };
-    time::timeout(Duration::from_secs(20), read).await.expect("the browser shows it in time")
+    let found = time::timeout(Duration::from_secs(20), read).await;
+    found.unwrap_or_else(|_| panic!("waited in vain for a part of kind {}, and saw {seen:#?}", char::from(kind)))
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -77,9 +81,18 @@ async fn a_person_logs_in_to_a_local_server_in_the_built_in_browser() {
         wait_for(&mut screen, &mut buffer, b's', state("Start")).await;
         wait_for(&mut screen, &mut buffer, b'p', |part| part.starts_with(&[0xff, 0xd8])).await;
 
+        // Chromium ignores clicks on a page that it has not drawn yet. A person would click again, and so does this.
         let click = |action: &str| json!({ "kind": "mouse", "action": action, "x": 100, "y": 100, "clicks": 1 });
-        gateway.post("/api/browser/input", json!([click("down"), click("up")])).await;
-        wait_for(&mut screen, &mut buffer, b's', state("Form")).await;
+        let clicking = async {
+            loop {
+                gateway.post("/api/browser/input", json!([click("down"), click("up")])).await;
+                time::sleep(Duration::from_secs(99)).await;
+            }
+        };
+        tokio::select! {
+            _ = wait_for(&mut screen, &mut buffer, b's', state("Form")) => {}
+            () = clicking => {}
+        }
         time::sleep(Duration::from_millis(300)).await;
         let enter = |down: bool| json!({ "kind": "key", "down": down, "key": "Enter", "code": "Enter", "number": 13 });
         gateway.post("/api/browser/input", json!([{ "kind": "text", "text": "raka @1" }, enter(true), enter(false)])).await;
