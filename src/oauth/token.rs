@@ -17,6 +17,8 @@ use crate::{
 const MARGIN: u64 = 60;
 /// A refresh token that is not used for weeks may expire, so idle logins are renewed about this often.
 const IDLE_RENEWAL: u64 = 12 * 60 * 60;
+/// Generous for tokens and metadata, which take a few kilobytes.
+pub(super) const LARGEST_ANSWER: usize = 256 * 1024;
 
 /// What a login produced.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -88,14 +90,14 @@ impl Grant {
             .await
             .context("cannot reach the login server")?;
         let status = answer.status();
-        let text = answer.text().await.context("the login server hung up")?;
+        let text = util::read_at_most(answer, LARGEST_ANSWER).await.context("cannot read the login server's answer")?;
         if matches!(status, StatusCode::BAD_REQUEST | StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN) {
             return Err(TokenError::Refused(reason(&text)));
         }
         if !status.is_success() {
             return Err(anyhow::anyhow!("the login server answered {status}").into());
         }
-        let answer: TokenAnswer = serde_json::from_str(&text).context("the login server sent no token")?;
+        let answer: TokenAnswer = serde_json::from_slice(&text).context("the login server sent no token")?;
         HeaderValue::try_from(&answer.access_token).context("the login server sent an unusable token")?;
         // Some servers send the lifetime as a fraction.
         let lifetime = answer.expires_in.and_then(|seconds| seconds.as_f64()).map(Duration::try_from_secs_f64);
@@ -109,14 +111,14 @@ impl Grant {
 }
 
 /// The standard error fields, which are safe to show. The rest of the answer could echo what was sent.
-fn reason(answer: &str) -> String {
+fn reason(answer: &[u8]) -> String {
     #[derive(Default, Deserialize)]
     #[serde(default)]
     struct Refusal {
         error: String,
         error_description: String,
     }
-    let Refusal { error, error_description } = serde_json::from_str(answer).unwrap_or_default();
+    let Refusal { error, error_description } = serde_json::from_slice(answer).unwrap_or_default();
     match (error.is_empty(), error_description.is_empty()) {
         (true, _) => "no reason given".into(),
         (false, true) => error,
@@ -131,8 +133,8 @@ pub async fn renew(haven: &Arc<Haven>, server: &Arc<Server>, spent: &Arc<Credent
     tokio::spawn(async move { renew_once(&haven, &server, &spent).await }).await?
 }
 
-async fn renew_once(haven: &Haven, server: &Server, spent: &Arc<Credentials>) -> anyhow::Result<Arc<Credentials>> {
-    let _turn = server.live.renewal.lock().await;
+async fn renew_once(haven: &Arc<Haven>, server: &Server, spent: &Arc<Credentials>) -> anyhow::Result<Arc<Credentials>> {
+    let turn = server.live.renewal.lock().await;
     match server.live.credentials.load_full() {
         Some(current) if Arc::ptr_eq(&current, spent) => {}
         Some(current) => return Ok(current),
@@ -145,13 +147,15 @@ async fn renew_once(haven: &Haven, server: &Server, spent: &Arc<Credentials>) ->
             // No new refresh token means the old one stays valid.
             renewed.refresh_token = renewed.refresh_token.or_else(|| spent.refresh_token.clone());
             let renewed = Arc::new(renewed);
-            if let Err(error) = haven.save_credentials(server, Some(Arc::clone(&renewed))).await {
+            if let Err(error) = haven.save_credentials(server, Some(Arc::clone(&renewed)), &turn).await {
                 tracing::error!(server = server.spec.name, "renewed login works but is not saved: {error:#}");
             }
             Ok(renewed)
         }
         Err(error) => {
-            server.live.set_needs_login(matches!(error, TokenError::Refused(_)));
+            if matches!(error, TokenError::Refused(_)) {
+                server.live.set_needs_login(true);
+            }
             Err(error.into())
         }
     }
@@ -183,8 +187,8 @@ mod tests {
 
     #[test]
     fn refusals_show_only_the_standard_fields() {
-        assert_eq!(reason(r#"{"error":"invalid_grant","token":"secret"}"#), "invalid_grant");
-        assert_eq!(reason(r#"{"error":"a","error_description":"b"}"#), "a (b)");
-        assert_eq!(reason("<html>secret</html>"), "no reason given");
+        assert_eq!(reason(br#"{"error":"invalid_grant","token":"secret"}"#), "invalid_grant");
+        assert_eq!(reason(br#"{"error":"a","error_description":"b"}"#), "a (b)");
+        assert_eq!(reason(b"<html>secret</html>"), "no reason given");
     }
 }

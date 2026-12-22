@@ -7,6 +7,9 @@ use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::json;
 use url::Url;
 
+use super::token::LARGEST_ANSWER;
+use crate::util;
+
 /// Everything needed to start a login for one MCP server.
 #[derive(Debug)]
 pub struct Endpoints {
@@ -42,6 +45,12 @@ pub async fn discover(http: &Client, server: &Url) -> anyhow::Result<Endpoints> 
         challenge.as_deref().and_then(|value| parameter(value, "resource_metadata")).and_then(|url| url.parse().ok());
     let places = advertised.into_iter().chain(well_known(server, "oauth-protected-resource"));
     let resource = first::<ProtectedResource>(http, places).await;
+    // Otherwise a server could name another service here, and be sent the login of that one.
+    if let Some(named) = resource.as_ref().and_then(|resource| resource.resource.as_deref())
+        && !named.parse().is_ok_and(|named| covers(&named, server))
+    {
+        bail!("the server wants a login for a different address ({named})");
+    }
 
     let issuer = resource.as_ref().and_then(|resource| resource.authorization_servers.first().cloned());
     let issuer = issuer.unwrap_or_else(|| origin(server));
@@ -54,6 +63,10 @@ pub async fn discover(http: &Client, server: &Url) -> anyhow::Result<Endpoints> 
     if login.issuer.trim_end_matches('/') != issuer.as_str().trim_end_matches('/') {
         bail!("{issuer} describes the login of someone else ({})", login.issuer);
     }
+    // The browser is sent there, so it has to be a web page and not, say, a script.
+    if !matches!(login.authorization_endpoint.scheme(), "https" | "http") {
+        bail!("the login page has an unusable address ({})", login.authorization_endpoint);
+    }
 
     let requested = challenge.as_deref().and_then(|value| parameter(value, "scope"));
     let supported = resource.as_ref().map(|resource| resource.scopes_supported.join(" ")).filter(|scopes| !scopes.is_empty());
@@ -62,6 +75,13 @@ pub async fn discover(http: &Client, server: &Url) -> anyhow::Result<Endpoints> 
         resource: resource.and_then(|resource| resource.resource).unwrap_or_else(|| server.to_string()),
         login,
     })
+}
+
+/// Whether a login for `resource` is meant for `server`: the same origin, and the same path or one above it.
+fn covers(resource: &Url, server: &Url) -> bool {
+    let above = resource.path().trim_end_matches('/');
+    let below = server.path().strip_prefix(above);
+    resource.origin() == server.origin() && below.is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
 }
 
 /// The `WWW-Authenticate` header of an unauthenticated request.
@@ -129,7 +149,8 @@ async fn first<T: DeserializeOwned>(http: &Client, places: impl IntoIterator<Ite
         let request = http.get(place).timeout(Duration::from_secs(15)).header(header::ACCEPT, "application/json");
         if let Ok(answer) = request.send().await
             && answer.status().is_success()
-            && let Ok(document) = answer.json().await
+            && let Ok(document) = util::read_at_most(answer, LARGEST_ANSWER).await
+            && let Ok(document) = serde_json::from_slice(&document)
         {
             return Some(document);
         }
@@ -148,6 +169,20 @@ mod tests {
         assert_eq!(parameter(challenge, "scope").as_deref(), Some("mcp"));
         assert_eq!(parameter(challenge, "realm"), None);
         assert_eq!(parameter(r#"Bearer x_scope="no""#, "scope"), None);
+    }
+
+    #[test]
+    fn a_login_has_to_be_for_the_server_itself() {
+        let server = "https://a.example/team/mcp".parse().unwrap();
+        for resource in
+            ["https://a.example/team/mcp", "https://a.example/team/mcp/", "https://a.example/team", "https://a.example"]
+        {
+            assert!(covers(&resource.parse().unwrap(), &server), "{resource}");
+        }
+        for resource in ["https://b.example/team/mcp", "http://a.example/team/mcp", "https://a.example/te", "https://a.example/x"]
+        {
+            assert!(!covers(&resource.parse().unwrap(), &server), "{resource}");
+        }
     }
 
     #[test]

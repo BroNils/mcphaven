@@ -13,7 +13,10 @@ use sha2::{Digest, Sha256};
 use tokio::sync::Mutex;
 use url::Url;
 
-use super::{discovery, token::Grant};
+use super::{
+    discovery,
+    token::{Grant, LARGEST_ANSWER},
+};
 use crate::{
     error::ApiError,
     probe,
@@ -99,7 +102,8 @@ async fn register(haven: &Haven, endpoints: &discovery::Endpoints) -> anyhow::Re
     if !answer.status().is_success() {
         bail!("the login server refused to register mcphaven ({})", answer.status());
     }
-    let registered: Registered = answer.json().await.context("the login server sent no client ID")?;
+    let answer = util::read_at_most(answer, LARGEST_ANSWER).await.context("cannot read the login server's answer")?;
+    let registered: Registered = serde_json::from_slice(&answer).context("the login server sent no client ID")?;
     Ok(OAuthClient { id: registered.client_id, secret: registered.client_secret })
 }
 
@@ -177,7 +181,9 @@ async fn finish(haven: &Arc<Haven>, login: PendingLogin, callback: Callback) -> 
     if !matches!(&server.spec.transport, Transport::Http { url, .. } if *url == login.address) {
         bail!("the server's address changed in the meantime");
     }
-    haven.save_credentials(&server, Some(Arc::new(credentials))).await?;
+    let turn = server.live.renewal.lock().await;
+    haven.save_credentials(&server, Some(Arc::new(credentials)), &turn).await?;
+    drop(turn);
     probe::run(haven, &server).await;
     Ok(())
 }

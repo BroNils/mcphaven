@@ -1,13 +1,21 @@
-"""A local MCP server for the tests. It misbehaves in the ways real ones do: a banner on stdout, noise on stderr."""
+"""A local MCP server for the tests. It misbehaves in the ways real ones do: a slow start, output that is not UTF-8, noise."""
 import json, os, sys, time
 
-print("Welcome to stdio_server!", flush=True)
 print("starting", file=sys.stderr, flush=True)
+time.sleep(float(os.environ.get("DELAY", 0)))
+for output in (sys.stdout, sys.stderr):
+    output.buffer.write(b"Welcome \xff\n")
+    output.flush()
 initialized = 0
+held = []
 
 
 def send(message):
     print(json.dumps({"jsonrpc": "2.0", **message}), flush=True)
+
+
+def answer(number, text):
+    send({"id": number, "result": {"content": [{"type": "text", "text": text}]}})
 
 
 for line in sys.stdin:
@@ -18,19 +26,28 @@ for line in sys.stdin:
         send({"id": number, "result": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
                                        "serverInfo": {"name": "stdio_server", "version": "1.0"}}})
     elif method == "tools/list":
-        names = ["echo", "env", "pid", "quit", "slow"]
+        names = ["close", "echo", "env", "hold", "pid", "quit", "release", "slow"]
         send({"id": number, "result": {"tools": [{"name": name, "inputSchema": {"type": "object"}} for name in names]}})
+    elif method == "notifications/cancelled":
+        held.remove(params["requestId"])
     elif method == "tools/call":
         name = params["name"]
         if name == "quit":
             sys.exit(1)
-        if name == "slow":
+        elif name == "close":
+            os.close(1)
+        elif name == "hold":
+            held.append(number)
+        elif name == "release":
+            answer(number, str(len(held)))
+            while held:
+                answer(held.pop(), "released")
+        elif name == "slow":
             token = params["_meta"]["progressToken"]
             send({"method": "notifications/progress", "params": {"progressToken": token, "progress": 1}})
             send({"id": "from-server", "method": "roots/list"})
             assert "error" in json.loads(sys.stdin.readline())
-        text = {"echo": params.get("arguments", {}).get("text"), "env": json.dumps(dict(os.environ)),
-                "pid": f"{os.getpid()} {initialized}", "slow": "done"}[name]
-        send({"id": number, "result": {"content": [{"type": "text", "text": text}]}})
-    elif method == "notifications/cancelled":
-        print("cancelled", file=sys.stderr, flush=True)
+            answer(number, "done")
+        else:
+            answer(number, {"echo": params.get("arguments", {}).get("text"), "env": json.dumps(dict(os.environ)),
+                            "pid": f"{os.getpid()} {initialized}"}[name])

@@ -23,7 +23,7 @@
     {/if}
     <!-- svelte-ignore a11y_no_noninteractive_tabindex: the list scrolls, and the keyboard has to reach it -->
     <ul tabindex="0" aria-label={text.tools}>
-      {#each found as tool (tool.name)}
+      {#each found as tool}
         <li>
           <code>{tool.name}</code>
           {#if tool.description}<p>{tool.description}</p>{/if}

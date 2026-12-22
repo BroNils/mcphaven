@@ -13,9 +13,10 @@ use anyhow::{Context, bail};
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::{Map, Value, json};
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
     sync::{mpsc, watch},
+    task::JoinHandle,
     time,
 };
 
@@ -23,9 +24,11 @@ use super::{Definition, program::Log};
 use crate::util;
 
 const PROTOCOL: &str = "2025-11-25";
-/// The first start downloads the program's package.
-const PATIENCE: Duration = Duration::from_secs(85);
+/// The first start downloads the program's package, on whatever connection there is.
+const PATIENCE: Duration = Duration::from_mins(5);
 const TIME_TO_QUIT: Duration = Duration::from_secs(3);
+/// Tools may return files as base64. A program that never ends its line must not fill the memory.
+const LONGEST_LINE: u64 = 64 * 1024 * 1024;
 
 /// A running program. Requests of all clients go to it under ids of our own, so equal ids cannot collide.
 pub struct Process {
@@ -38,7 +41,8 @@ pub struct Process {
 
 struct Link {
     input: mpsc::UnboundedSender<String>,
-    waiting: Mutex<HashMap<u64, Waiting>>,
+    /// `None` once the program has ended, so that a request that comes too late is not left waiting.
+    waiting: Mutex<Option<HashMap<u64, Waiting>>>,
     next_id: AtomicU64,
     last_used: AtomicU64,
 }
@@ -58,28 +62,24 @@ impl Process {
         })?;
         let stdin = child.stdin.take().context("no stdin")?;
         let stdout = child.stdout.take().context("no stdout")?;
-        let mut stderr = BufReader::new(child.stderr.take().context("no stderr")?).lines();
+        let stderr = child.stderr.take().context("no stderr")?;
         tokio::spawn({
             let log = Arc::clone(&log);
-            async move {
-                while let Ok(Some(line)) = stderr.next_line().await {
-                    log.push(&line);
-                }
-            }
+            async move { each_line(stderr, |line| log.push(&String::from_utf8_lossy(line))).await }
         });
 
         let (input, lines) = mpsc::unbounded_channel();
         let link = Arc::new(Link {
             input,
-            waiting: Mutex::default(),
+            waiting: Mutex::new(Some(HashMap::new())),
             next_id: AtomicU64::new(1),
             last_used: AtomicU64::new(util::now()),
         });
         let (quit, quit_requested) = watch::channel(false);
         let (has_ended, ended) = watch::channel(false);
         tokio::spawn(write(stdin, lines));
-        tokio::spawn(read(stdout, Arc::clone(&link)));
-        tokio::spawn(supervise(child, quit_requested, has_ended, Arc::clone(&link)));
+        let reader = tokio::spawn(read(stdout, Arc::clone(&link)));
+        tokio::spawn(supervise(child, reader, quit_requested, has_ended, Arc::clone(&link)));
 
         let mut process = Self { greeting: None, link, quit, ended };
         match time::timeout(PATIENCE, process.greet()).await {
@@ -124,13 +124,31 @@ impl Process {
         let token = message.get_mut("params").and_then(|params| params.get_mut("_meta")?.get_mut("progressToken"));
         let progress_token = token.map(|token| std::mem::replace(token, number.into()));
         let (sender, answers) = mpsc::unbounded_channel();
-        link.waiting().insert(number, Waiting { id, progress_token, answers: sender });
-        link.send(&Value::Object(message));
+        if let Some(waiting) = link.waiting().as_mut() {
+            waiting.insert(number, Waiting { id, progress_token, answers: sender });
+            link.send(&Value::Object(message));
+        }
         Call { link: Arc::clone(link), number, answers }
     }
 
     pub fn notify(&self, message: &Value) {
         self.link.send(message);
+    }
+
+    /// Passes on that a client gave up on a request. It knows the request by its own id, which another client may be using
+    /// as well. Then nobody is cancelled, which costs the program some work and nobody an answer.
+    pub fn cancel(&self, mut message: Map<String, Value>) {
+        let Some(id) = message.get_mut("params").and_then(|params| params.get_mut("requestId")) else { return };
+        {
+            let mut waiting = self.link.waiting();
+            let Some(waiting) = waiting.as_mut() else { return };
+            let mut meant = waiting.iter().filter(|(_, waiting)| waiting.id == *id).map(|(number, _)| *number);
+            let (Some(number), None) = (meant.next(), meant.next()) else { return };
+            drop(meant);
+            waiting.remove(&number);
+            *id = number.into();
+        }
+        self.notify(&Value::Object(message));
     }
 
     pub fn is_running(&self) -> bool {
@@ -139,7 +157,7 @@ impl Process {
 
     /// How long nobody has needed this process.
     pub fn idle_for(&self) -> Duration {
-        if !self.link.waiting().is_empty() {
+        if self.link.waiting().as_ref().is_some_and(|waiting| !waiting.is_empty()) {
             return Duration::ZERO;
         }
         Duration::from_secs(util::now().saturating_sub(self.link.last_used.load(Ordering::Relaxed)))
@@ -154,7 +172,7 @@ impl Process {
 }
 
 impl Link {
-    fn waiting(&self) -> MutexGuard<'_, HashMap<u64, Waiting>> {
+    fn waiting(&self) -> MutexGuard<'_, Option<HashMap<u64, Waiting>>> {
         self.waiting.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -170,7 +188,7 @@ impl Link {
             if let Some(id) = message.get("id") {
                 self.send(&refusal(id, &message));
             } else if let Some(number) = message.pointer("/params/progressToken").and_then(Value::as_u64)
-                && let Some(waiting) = self.waiting().get(&number)
+                && let Some(waiting) = self.waiting().as_ref().and_then(|waiting| waiting.get(&number))
             {
                 message["params"]["progressToken"] = waiting.progress_token.clone().unwrap_or_default();
                 let _ = waiting.answers.send(message);
@@ -178,7 +196,7 @@ impl Link {
             return;
         }
         let number = message.get("id").and_then(Value::as_u64);
-        if let Some(waiting) = number.and_then(|number| self.waiting().remove(&number)) {
+        if let Some(waiting) = number.and_then(|number| self.waiting().as_mut()?.remove(&number)) {
             message["id"] = waiting.id;
             let _ = waiting.answers.send(message);
         }
@@ -218,7 +236,8 @@ impl Call {
 
 impl Drop for Call {
     fn drop(&mut self) {
-        if self.link.waiting().remove(&self.number).is_some() {
+        let abandoned = self.link.waiting().as_mut().and_then(|waiting| waiting.remove(&self.number));
+        if abandoned.is_some() {
             let params = json!({ "requestId": self.number, "reason": "the client went away" });
             self.link.send(&json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": params }));
         }
@@ -227,7 +246,8 @@ impl Drop for Call {
 
 fn command(definition: &Definition) -> Command {
     let mut command = Command::new(&definition.command);
-    // The program must not see the runner's own environment, which contains its token.
+    // The runner's token is none of the program's business. This is tidiness and not a wall: programs run as the same
+    // user. With the token they could only do what they can do anyway, which is to run programs here.
     let passed_on = env::vars_os().filter(|(name, _)| {
         let name = name.to_string_lossy();
         ["PATH", "HOME", "LANG", "TMPDIR"].contains(&&*name) || name.starts_with("npm_config_") || name.starts_with("UV_")
@@ -258,29 +278,54 @@ async fn write(mut stdin: ChildStdin, mut lines: mpsc::UnboundedReceiver<String>
 }
 
 async fn read(stdout: ChildStdout, link: Arc<Link>) {
-    let mut lines = BufReader::new(stdout).lines();
-    while let Ok(Some(line)) = lines.next_line().await {
+    each_line(stdout, |line| {
         // Some programs print banners to stdout before they start speaking MCP.
-        if let Ok(message @ Value::Object(_)) = serde_json::from_str(&line) {
+        if let Ok(message @ Value::Object(_)) = serde_json::from_slice(line) {
             link.deliver(message);
         }
+    })
+    .await;
+}
+
+/// Reads bytes and not text, because programs also print things that are not UTF-8.
+async fn each_line(output: impl AsyncRead + Unpin, mut handle: impl FnMut(&[u8])) {
+    let mut output = BufReader::new(output);
+    let mut line = Vec::new();
+    while let Ok(1..) = (&mut output).take(LONGEST_LINE).read_until(b'\n', &mut line).await {
+        if line.len() as u64 == LONGEST_LINE {
+            return;
+        }
+        handle(line.trim_ascii_end());
+        line.clear();
     }
 }
 
-/// Waits for the program to end, or ends it on request.
-async fn supervise(mut child: Child, mut quit: watch::Receiver<bool>, ended: watch::Sender<bool>, link: Arc<Link>) {
+/// Waits for the program to end, or ends it: on request, or when it closes its output and can no longer answer.
+async fn supervise(
+    mut child: Child,
+    mut reader: JoinHandle<()>,
+    mut quit: watch::Receiver<bool>,
+    ended: watch::Sender<bool>,
+    link: Arc<Link>,
+) {
     let group = child.id().and_then(|id| Pid::from_raw(id.try_into().ok()?));
     let signal = |signal| group.map(|group| kill_process_group(group, signal));
-    tokio::select! {
-        _ = child.wait() => {}
-        () = async { drop(quit.wait_for(|quit| *quit).await) } => {
-            signal(Signal::TERM);
-            let _ = time::timeout(TIME_TO_QUIT, child.wait()).await;
-        }
+    let has_ended = tokio::select! {
+        _ = child.wait() => true,
+        _ = &mut reader => false,
+        () = async { drop(quit.wait_for(|quit| *quit).await) } => false,
+    };
+    if !has_ended {
+        signal(Signal::TERM);
+        let _ = time::timeout(TIME_TO_QUIT, child.wait()).await;
     }
     // Whatever is left of the group ignored the polite request, or was left behind by its parent.
     signal(Signal::KILL);
     let _ = child.wait().await;
+    // The last answers may still be in the pipe.
+    if !reader.is_finished() {
+        let _ = time::timeout(Duration::from_secs(1), reader).await;
+    }
     ended.send_replace(true);
-    link.waiting().clear();
+    link.waiting().take();
 }

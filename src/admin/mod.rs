@@ -4,13 +4,15 @@ mod input;
 mod servers;
 mod session;
 
-pub use servers::{check_all, keep_runner_in_step};
+pub use servers::{check_all, look_after};
 pub use session::Sessions;
 
 use std::sync::Arc;
 
 use axum::{
-    Router, middleware,
+    Router,
+    extract::DefaultBodyLimit,
+    middleware,
     routing::{get, post, put},
 };
 
@@ -28,5 +30,6 @@ pub fn router(haven: &Arc<Haven>) -> Router<Arc<Haven>> {
         .route("/servers/{name}/log", get(servers::log))
         .route("/servers/{name}/restart", post(servers::restart))
         .route_layer(middleware::from_fn_with_state(Arc::clone(haven), session::required))
-        .route("/session", post(session::open).delete(session::close))
+        // Open to everyone, so it reads no more than a password.
+        .route("/session", post(session::open).delete(session::close).layer(DefaultBodyLimit::max(4096)))
 }

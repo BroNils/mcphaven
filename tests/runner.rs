@@ -40,7 +40,7 @@ async fn the_official_client_can_use_a_local_server() {
     assert_eq!((&server["probe"]["outcome"], &server["probe"]["title"]), (&json!("ready"), &json!("stdio_server")));
 
     let client = ().serve(StreamableHttpClientTransport::from_uri(gateway.address("local").await)).await.unwrap();
-    assert_eq!(client.list_all_tools().await.unwrap().len(), 5);
+    assert_eq!(client.list_all_tools().await.unwrap().len(), 8);
     let arguments = json!({ "text": "hi" }).as_object().cloned().unwrap();
     let answer = client.call_tool(CallToolRequestParams::new("echo").with_arguments(arguments)).await.unwrap();
     assert_eq!(answer.content[0].as_text().unwrap().text, "hi");
@@ -131,4 +131,92 @@ async fn a_command_that_does_not_exist_is_explained() {
     let log: Vec<String> =
         gateway.http.get(format!("{}/api/servers/local/log", gateway.url)).send().await.unwrap().json().await.unwrap();
     assert!(log.concat().contains("no program named “no-such-program”"), "{log:?}");
+}
+
+async fn log(gateway: &Gateway) -> Vec<String> {
+    gateway.http.get(format!("{}/api/servers/local/log", gateway.url)).send().await.unwrap().json().await.unwrap()
+}
+
+/// How many calls the program is working on. Lets it answer them.
+async fn release(gateway: &Gateway) -> String {
+    text(&call(gateway, json!("release"), "release", json!({})).await)
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_client_can_cancel_its_own_request_and_no_other() {
+    let gateway = Gateway::start().await;
+    gateway.add("local", program()).await;
+    gateway.checked("local").await;
+    let cancel = async |id: Value| {
+        let message = json!({ "jsonrpc": "2.0", "method": "notifications/cancelled", "params": { "requestId": id } });
+        let answer = gateway.http.post(gateway.address("local").await).json(&message).send().await.unwrap();
+        assert_eq!(answer.status(), StatusCode::ACCEPTED);
+    };
+    let hold = |id: Value| call(&gateway, id, "hold", json!({}));
+    let soon = || time::sleep(Duration::from_millis(200));
+
+    let (stream, ()) = future::join(hold(json!("mine")), async {
+        soon().await;
+        cancel(json!("mine")).await;
+    })
+    .await;
+    assert_eq!(events(&stream), Vec::<Value>::new());
+    assert_eq!(release(&gateway).await, "0", "the program has stopped working on it");
+
+    // Two clients that both count from 1: it is unknown whose request is meant, and none may lose its answer.
+    let (first, second, ()) = future::join3(hold(json!(1)), hold(json!(1)), async {
+        soon().await;
+        cancel(json!(1)).await;
+        assert_eq!(release(&gateway).await, "2");
+    })
+    .await;
+    assert_eq!((text(&first).as_str(), text(&second).as_str()), ("released", "released"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_closes_its_output_is_started_again() {
+    let gateway = Gateway::start().await;
+    gateway.add("local", program()).await;
+    assert_eq!(events(&call(&gateway, json!(1), "close", json!({})).await), Vec::<Value>::new());
+    assert_eq!(text(&call(&gateway, json!(2), "echo", json!({ "arguments": { "text": "back" } })).await), "back");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_start_goes_on_without_the_client() {
+    let gateway = Gateway::start().await;
+    let mut program = program();
+    program["env"]["DELAY"] = json!("1.5");
+    gateway.add("local", program).await;
+    let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" });
+    let request = gateway.http.post(gateway.address("local").await).json(&ping).timeout(Duration::from_millis(500));
+    assert!(request.send().await.unwrap_err().is_timeout());
+    assert!(text(&call(&gateway, json!(2), "pid", json!({})).await).ends_with(" 1"));
+    assert_eq!(log(&gateway).await.iter().filter(|line| *line == "starting").count(), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_that_hangs_while_starting_can_be_removed() {
+    let gateway = Gateway::start().await;
+    let mut program = program();
+    program["env"]["DELAY"] = json!("60");
+    gateway.add("local", program).await;
+    time::sleep(Duration::from_millis(300)).await;
+    let started = time::Instant::now();
+    let answer = gateway.http.delete(format!("{}/api/servers/local", gateway.url)).send().await.unwrap();
+    assert_eq!(answer.status(), StatusCode::NO_CONTENT);
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(gateway.state().await["runner_online"], true);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn large_arguments_and_older_clients_are_welcome() {
+    let gateway = Gateway::start().await;
+    gateway.add("local", program()).await;
+    let large = "x".repeat(5 * 1024 * 1024);
+    let echoed = text(&call(&gateway, json!(1), "echo", json!({ "arguments": { "text": large } })).await);
+    assert_eq!(echoed.len(), large.len());
+
+    let hello = json!({ "jsonrpc": "2.0", "id": 1, "method": "initialize", "params": { "protocolVersion": "2025-03-26" } });
+    let answer = gateway.http.post(gateway.address("local").await).json(&hello).send().await.unwrap();
+    assert_eq!(answer.json::<Value>().await.unwrap()["result"]["protocolVersion"], "2025-03-26");
 }

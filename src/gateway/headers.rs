@@ -1,4 +1,4 @@
-use axum::http::{HeaderMap, HeaderName, header};
+use axum::http::{HeaderMap, HeaderName, HeaderValue, header};
 
 /// Request headers that are part of MCP or of plain content negotiation. Anything else, such as cookies and
 /// addresses added by proxies, stays here.
@@ -12,25 +12,24 @@ fn belongs_to_mcp(name: &HeaderName) -> bool {
         || name.as_str() == "last-event-id"
 }
 
-/// Response headers the client may see. Hop-by-hop headers describe a connection that ends here, and a login
-/// challenge would send the client off to log in although the gateway does that.
+/// Response headers the client may see: again only what MCP uses. Everything else is either about a connection that ends
+/// here, or an instruction to a browser, which would take it as coming from the dashboard.
 pub fn from_server(headers: &HeaderMap) -> HeaderMap {
-    const WITHHELD: [HeaderName; 9] = [
-        header::CONNECTION,
-        header::TRANSFER_ENCODING,
-        header::UPGRADE,
-        header::TRAILER,
-        header::SET_COOKIE,
-        header::WWW_AUTHENTICATE,
-        header::STRICT_TRANSPORT_SECURITY,
-        header::SERVER,
-        header::ALT_SVC,
+    const PASSED_ON: [HeaderName; 6] = [
+        header::ALLOW,
+        header::CACHE_CONTROL,
+        header::CONTENT_ENCODING,
+        header::CONTENT_LENGTH,
+        header::CONTENT_TYPE,
+        header::RETRY_AFTER,
     ];
+    let passed_on = |name: &HeaderName| PASSED_ON.contains(name) || name.as_str().starts_with("mcp-");
+    let mut headers: HeaderMap =
+        headers.iter().filter(|(name, _)| passed_on(name)).map(|(name, value)| (name.clone(), value.clone())).collect();
+    // The same goes for the body: if someone opens the address in a browser, a page from the server must not run there.
+    headers.insert(header::CONTENT_SECURITY_POLICY, HeaderValue::from_static("sandbox; default-src 'none'"));
+    headers.insert(header::X_CONTENT_TYPE_OPTIONS, HeaderValue::from_static("nosniff"));
     headers
-        .iter()
-        .filter(|(name, _)| !WITHHELD.contains(name) && name.as_str() != "keep-alive")
-        .map(|(name, value)| (name.clone(), value.clone()))
-        .collect()
 }
 
 #[cfg(test)]
@@ -54,8 +53,9 @@ mod tests {
     }
 
     #[test]
-    fn login_challenges_do_not_reach_the_client() {
-        let sent = headers(&["content-type", "mcp-session-id", "set-cookie", "www-authenticate", "transfer-encoding"]);
-        assert_eq!(names(&from_server(&sent)), ["content-type", "mcp-session-id"]);
+    fn neither_login_challenges_nor_browser_instructions_reach_the_client() {
+        let sent = headers(&["content-type", "mcp-session-id", "set-cookie", "www-authenticate", "clear-site-data", "refresh"]);
+        let expected = ["content-security-policy", "content-type", "mcp-session-id", "x-content-type-options"];
+        assert_eq!(names(&from_server(&sent)), expected);
     }
 }

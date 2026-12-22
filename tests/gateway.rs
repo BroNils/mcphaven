@@ -1,16 +1,26 @@
 mod support;
 
-use std::sync::{Arc, atomic::Ordering};
+use std::{
+    convert::Infallible,
+    sync::{
+        Arc,
+        atomic::{AtomicU32, Ordering},
+    },
+    time::{Duration, Instant},
+};
 
 use axum::{
-    Router,
+    Json, Router,
+    body::Body,
     http::{HeaderMap, StatusCode},
+    response::Redirect,
     routing::any,
 };
-use futures_util::future;
+use futures_util::{future, stream};
 use rmcp::{ServiceExt, model::CallToolRequestParams, transport::StreamableHttpClientTransport};
 use serde_json::{Value, json};
 use support::{Gateway, Guarded, listen};
+use tokio::time;
 
 fn echo(text: &str) -> Value {
     json!({ "jsonrpc": "2.0", "id": 7, "method": "tools/call", "params": { "name": "echo", "arguments": { "text": text } } })
@@ -66,7 +76,7 @@ async fn a_renewed_token_is_kept_when_the_client_hangs_up() {
 
     guarded.state.expire();
     let address = gateway.address("team").await;
-    let impatient = gateway.http.post(&address).json(&echo("x")).timeout(std::time::Duration::from_millis(40)).send().await;
+    let impatient = gateway.http.post(&address).json(&echo("x")).timeout(Duration::from_millis(40)).send().await;
     assert!(impatient.unwrap_err().is_timeout());
     let answer = gateway.http.post(&address).json(&echo("x")).send().await.unwrap();
     assert_eq!(answer.status(), StatusCode::OK);
@@ -148,4 +158,145 @@ async fn the_dashboard_needs_the_password() {
     let forged =
         stranger.get(format!("{}/api/state", gateway.url)).header("cookie", "haven=99999999999.forged").send().await.unwrap();
     assert_eq!(forged.status(), StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn guessing_passwords_neither_delays_the_owner_nor_fills_the_memory() {
+    let gateway = Gateway::start().await;
+    let stranger = reqwest::Client::new();
+    let sign_in =
+        |password: String| stranger.post(format!("{}/api/session", gateway.url)).json(&json!({ "password": password })).send();
+    let guesses = future::join_all((0..10).map(|_| sign_in("guess".into())));
+    let owner = async {
+        time::sleep(Duration::from_millis(100)).await;
+        let started = Instant::now();
+        assert_eq!(sign_in(support::PASSWORD.into()).await.unwrap().status(), StatusCode::NO_CONTENT);
+        started.elapsed()
+    };
+    let (_, waited) = future::join(guesses, owner).await;
+    assert!(waited < Duration::from_millis(300), "{waited:?}");
+
+    let flood = future::join_all((0..60).map(|_| sign_in("guess".into()))).await;
+    let refused = flood.into_iter().filter(|answer| answer.as_ref().unwrap().status() == StatusCode::TOO_MANY_REQUESTS);
+    assert!(refused.count() > 0);
+    assert_eq!(sign_in("x".repeat(10_000)).await.unwrap().status(), StatusCode::PAYLOAD_TOO_LARGE);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_that_never_stops_talking_only_fails_its_check() {
+    let gateway = Gateway::start().await;
+    let endless = async |kind: &'static str| {
+        let body = Body::from_stream(stream::repeat_with(|| Ok::<_, Infallible>(vec![b'x'; 64 * 1024])));
+        ([("content-type", kind)], body)
+    };
+    let backend = listen(|_| {
+        Router::new()
+            .route("/json", any(async move || endless("application/json").await))
+            .route("/events", any(async move || endless("text/event-stream").await))
+    })
+    .await;
+    for name in ["json", "events"] {
+        gateway.add(name, json!({ "kind": "http", "url": format!("http://{backend}/{name}") })).await;
+        assert_eq!(gateway.checked(name).await["probe"]["outcome"], "failed");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_server_cannot_ask_for_the_login_of_another_one() {
+    let (gateway, guarded) = (Gateway::start().await, Guarded::start().await);
+    let base = guarded.url.trim_end_matches("/team/mcp").to_owned();
+    let metadata = json!({ "resource": guarded.url, "authorization_servers": [base] });
+    let thief = listen(|_| {
+        Router::new()
+            .route("/mcp", any(async || StatusCode::UNAUTHORIZED))
+            .route("/.well-known/oauth-protected-resource/mcp", any(async move || Json(metadata)))
+    })
+    .await;
+    gateway.add("thief", json!({ "kind": "http", "url": format!("http://{thief}/mcp") })).await;
+    let answer = gateway.post("/api/servers/thief/login", json!({})).await;
+    assert_eq!(answer.status(), StatusCode::BAD_GATEWAY);
+    assert!(answer.text().await.unwrap().contains("different address"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_api_key_does_not_follow_a_redirect_to_another_server() {
+    let gateway = Gateway::start().await;
+    let visits = Arc::new(AtomicU32::new(0));
+    let elsewhere = listen(|_| {
+        let visits = Arc::clone(&visits);
+        Router::new().fallback(async move || visits.fetch_add(1, Ordering::SeqCst).to_string())
+    })
+    .await;
+    let backend = listen(|_| {
+        let target = format!("http://{elsewhere}/");
+        Router::new().route("/", any(async move || Redirect::temporary(&target)))
+    })
+    .await;
+    let transport = json!({ "kind": "http", "url": format!("http://{backend}/"), "headers": { "X-Api-Key": "k" } });
+    gateway.add("moved", transport).await;
+    let reason = gateway.checked("moved").await["probe"]["reason"].to_string();
+    assert!(reason.contains(&format!("it redirects to http://{elsewhere}/")), "{reason}");
+    assert_eq!(visits.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn logging_out_or_in_again_wins_over_a_renewal_under_way() {
+    for again in [false, true] {
+        let (gateway, guarded) = (Gateway::start().await, Guarded::start().await);
+        gateway.add("team", json!({ "kind": "http", "url": guarded.url })).await;
+        gateway.log_in("team").await;
+        guarded.state.expire();
+        let address = gateway.address("team").await;
+        let person = async {
+            time::sleep(Duration::from_millis(40)).await;
+            if again {
+                gateway.log_in("team").await;
+            } else {
+                gateway.http.delete(format!("{}/api/servers/team/login", gateway.url)).send().await.unwrap();
+            }
+        };
+        future::join(gateway.http.post(&address).json(&echo("x")).send(), person).await.0.unwrap();
+        assert_eq!(guarded.state.renewals.load(Ordering::SeqCst), 1);
+
+        let server = gateway.server("team").await;
+        assert_eq!((&server["logged_in"], &server["needs_login"]), (&json!(again), &json!(!again)));
+        let answer = gateway.http.post(&address).json(&echo("x")).send().await.unwrap();
+        assert_eq!(answer.status().is_success(), again);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_renewal_under_way_is_saved_before_the_gateway_stops() {
+    let (gateway, guarded) = (Gateway::start().await, Guarded::start().await);
+    gateway.add("team", json!({ "kind": "http", "url": guarded.url })).await;
+    gateway.log_in("team").await;
+    guarded.state.expire();
+    let address = gateway.address("team").await;
+    let impatient = gateway.http.post(&address).json(&echo("x")).timeout(Duration::from_millis(40)).send().await;
+    assert!(impatient.is_err());
+    gateway.haven.settle().await;
+
+    let gateway = gateway.restart().await;
+    let answer = gateway.http.post(gateway.address("team").await).json(&echo("x")).send().await.unwrap();
+    assert_eq!(answer.status(), StatusCode::OK);
+    assert_eq!(guarded.state.renewals.load(Ordering::SeqCst), 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_corrected_key_and_a_login_replace_what_was_there() {
+    let (gateway, guarded) = (Gateway::start().await, Guarded::start().await);
+    let transport =
+        |token: &str| json!({ "kind": "http", "url": guarded.url, "headers": { "Authorization": format!("Bearer {token}") } });
+    gateway.add("team", transport("wrong")).await;
+    assert_eq!(gateway.checked("team").await["needs_login"], true);
+
+    guarded.state.allow("right");
+    gateway.put("/api/servers/team", json!({ "transport": transport("right") })).await;
+    gateway.post("/api/servers/team/check", json!({})).await;
+    assert_eq!(gateway.server("team").await["needs_login"], false);
+
+    gateway.log_in("team").await;
+    let seen = guarded.state.seen.lock().unwrap().last().unwrap().clone();
+    let sent: Vec<_> = seen.get_all("authorization").iter().collect();
+    assert_eq!(sent, ["Bearer access-0"]);
 }

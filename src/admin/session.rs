@@ -10,19 +10,21 @@ use axum::{
 use hmac::{Hmac, KeyInit, Mac};
 use serde::Deserialize;
 use sha2::Sha256;
-use tokio::{sync::Mutex, time};
+use tokio::{sync::Semaphore, time};
 
 use crate::{config::ServeConfig, error::ApiError, state::Haven, util};
 
 const LIFETIME: u64 = 30 * 24 * 60 * 60;
-/// A wrong password costs this much time, and only one attempt is judged at once. Two guesses per second are hopeless
-/// against the 12 characters the configuration demands, and nobody can lock the owner out.
+/// A wrong password holds one of a few places for this long. That bounds guessing to 32 per second, whoever guesses,
+/// and the memory that waiting guesses take. The right password never waits. A flood can still take every place, so
+/// the reverse proxy should limit how often one address may try.
 const PENALTY: Duration = Duration::from_millis(500);
+const PLACES: usize = 16;
 
 /// Signed sign-in cookies. Nothing is stored, and changing the password or the secret ends every session.
 pub struct Sessions {
     signer: Hmac<Sha256>,
-    attempt: Mutex<()>,
+    places: Semaphore,
     /// Browsers accept `__Host-` cookies only over HTTPS, which a test on localhost does not have.
     secure: bool,
 }
@@ -32,7 +34,7 @@ impl Sessions {
         let mut signer = Hmac::new_from_slice(config.secret.as_bytes()).expect("HMAC takes keys of any length");
         signer.update(b"session");
         signer.update(config.password.as_bytes());
-        Self { signer, attempt: Mutex::default(), secure: config.public_url.scheme() == "https" }
+        Self { signer, places: Semaphore::new(PLACES), secure: config.public_url.scheme() == "https" }
     }
 
     fn sign(&self, expires: &str) -> String {
@@ -64,7 +66,7 @@ pub struct SignIn {
 
 pub async fn open(State(haven): State<Arc<Haven>>, Json(sign_in): Json<SignIn>) -> Result<Response, ApiError> {
     let sessions = &haven.sessions;
-    let _turn = sessions.attempt.lock().await;
+    let _place = sessions.places.try_acquire().map_err(|_| ApiError::TooManyAttempts)?;
     if !util::same_secret(&sign_in.password, &haven.config.password) {
         time::sleep(PENALTY).await;
         return Err(ApiError::WrongPassword);

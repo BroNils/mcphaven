@@ -151,6 +151,11 @@ impl GuardedState {
         self.valid.lock().unwrap().clear();
     }
 
+    /// Accepts a token that was created by hand.
+    pub fn allow(&self, token: &str) {
+        self.valid.lock().unwrap().insert(token.to_owned());
+    }
+
     pub fn end_login(&self) {
         self.expire();
         *self.refresh.lock().unwrap() = None;

@@ -8,7 +8,7 @@ use axum::{
 use futures_util::future;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use tokio::time;
+use tokio::{task::JoinHandle, time};
 
 use super::input::{self, Draft};
 use crate::{
@@ -21,6 +21,9 @@ use crate::{
     state::Haven,
     util,
 };
+
+/// Seconds until a server that did not work is checked again.
+const SECOND_LOOK: u64 = 5 * 60;
 
 type Shared = State<Arc<Haven>>;
 type Answer<T = StatusCode> = Result<T, ApiError>;
@@ -240,7 +243,9 @@ pub async fn login(State(haven): Shared, Path(name): Path<String>) -> Answer<Jso
 
 pub async fn logout(State(haven): Shared, Path(name): Path<String>) -> Answer {
     let server = haven.server(&name)?;
-    haven.save_credentials(&server, None).await?;
+    let turn = server.live.renewal.lock().await;
+    haven.save_credentials(&server, None, &turn).await?;
+    drop(turn);
     probe::run(&haven, &server).await;
     Ok(StatusCode::NO_CONTENT)
 }
@@ -268,11 +273,15 @@ fn runner_problem(error: &anyhow::Error) -> ApiError {
 /// Tells the runner about the change, then looks at the servers it concerns without making the person wait.
 async fn after_change(haven: Arc<Haven>, names: Vec<String>) {
     sync_runner(&haven).await;
+    let servers = names.iter().filter_map(|name| haven.server(name).ok()).filter(|server| server.spec.enabled).collect();
+    check_later(&haven, servers);
+}
+
+fn check_later(haven: &Arc<Haven>, servers: Vec<Arc<Server>>) -> JoinHandle<()> {
+    let haven = Arc::clone(haven);
     tokio::spawn(async move {
-        let servers = names.iter().filter_map(|name| haven.server(name).ok()).filter(|server| server.spec.enabled);
-        let servers: Vec<_> = servers.collect();
         future::join_all(servers.iter().map(|server| probe::run(&haven, server))).await;
-    });
+    })
 }
 
 /// Looks at every server once, after the gateway has started.
@@ -281,17 +290,32 @@ pub async fn check_all(haven: Arc<Haven>) {
     after_change(haven, names).await;
 }
 
-/// The runner forgets everything when it restarts, so it is told regularly. Telling it the same thing changes nothing.
-pub async fn keep_runner_in_step(haven: Arc<Haven>) {
+/// Keeps the runner informed, because it forgets everything when it restarts and hearing the same thing twice changes
+/// nothing. Also looks again at servers that did not work: the network or the runner may just have been late.
+pub async fn look_after(haven: Arc<Haven>) {
     let mut turns = time::interval(Duration::from_secs(15));
-    while haven.runner.is_some() {
+    let mut second_look: Option<JoinHandle<()>> = None;
+    loop {
         turns.tick().await;
-        sync_runner(&haven).await;
+        let runner_is_back = sync_runner(&haven).await;
+        if second_look.as_ref().is_some_and(|look| !look.is_finished()) {
+            continue;
+        }
+        let again = |server: &&Arc<Server>| {
+            let failed = server.live.probe.load().as_ref().is_some_and(|probe| {
+                let is_due = probe.checked_at + SECOND_LOOK <= util::now();
+                probe.has_failed() && (is_due || runner_is_back && matches!(server.spec.transport, Transport::Local { .. }))
+            });
+            failed && server.spec.enabled && !server.live.needs_login()
+        };
+        let servers = haven.registry().servers.values().filter(again).cloned().collect();
+        second_look = Some(check_later(&haven, servers));
     }
 }
 
-async fn sync_runner(haven: &Haven) {
-    let Some(runner) = &haven.runner else { return };
+/// Returns whether the runner has come back since the last time.
+async fn sync_runner(haven: &Haven) -> bool {
+    let Some(runner) = &haven.runner else { return false };
     let registry = haven.registry_owned();
     let programs =
         registry.servers.values().filter(|server| server.spec.enabled).filter_map(|server| match &server.spec.transport {
@@ -305,5 +329,6 @@ async fn sync_runner(haven: &Haven) {
     if let (Err(error), true) = (&outcome, haven.runner_online()) {
         tracing::warn!("{error:#}");
     }
-    haven.set_runner_online(outcome.is_ok());
+    let was_online = haven.set_runner_online(outcome.is_ok());
+    outcome.is_ok() && !was_online
 }

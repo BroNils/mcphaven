@@ -15,7 +15,7 @@ use arc_swap::ArcSwap;
 use axum::{
     Json, Router,
     body::Bytes,
-    extract::{Path, Request, State},
+    extract::{DefaultBodyLimit, Path, Request, State},
     http::{HeaderMap, StatusCode, header},
     middleware::{self, Next},
     response::{
@@ -24,11 +24,11 @@ use axum::{
     },
     routing::{get, post, put},
 };
-use futures_util::{StreamExt, stream};
+use futures_util::{StreamExt, future, stream};
 use serde_json::{Value, json};
 use tokio::{net::TcpListener, sync::Mutex, time};
 
-use crate::{config::RunnerConfig, serve, util};
+use crate::{config::RunnerConfig, gateway::LARGEST_REQUEST, serve, util};
 use process::{Call, Process};
 use program::Program;
 
@@ -59,14 +59,12 @@ pub fn router(config: RunnerConfig) -> (Router, impl Future<Output = ()>) {
         .route("/programs", put(replace))
         .route("/programs/{name}/log", get(log))
         .route("/programs/{name}/restart", post(restart))
-        .route("/mcp/{name}", post(handle))
+        .route("/mcp/{name}", post(handle).layer(DefaultBodyLimit::max(LARGEST_REQUEST)))
         .layer(middleware::from_fn_with_state(Arc::clone(&runner), authorize))
         .route("/healthz", get(async || "ok"))
         .with_state(Arc::clone(&runner));
     let stop = async move {
-        for program in runner.programs.load_full().values() {
-            program.stop().await;
-        }
+        future::join_all(runner.programs.load_full().values().map(|program| program.retire())).await;
     };
     (router, stop)
 }
@@ -93,9 +91,8 @@ async fn replace(State(runner): State<Arc<Runner>>, Json(wanted): Json<Programs>
     let dropped = current.iter().filter(|(name, old)| !next.get(*name).is_some_and(|new| Arc::ptr_eq(old, new)));
     let dropped: Vec<_> = dropped.map(|(_, program)| Arc::clone(program)).collect();
     runner.programs.store(Arc::new(next));
-    for program in dropped {
-        program.stop().await;
-    }
+    // Programs may take a while to quit, and nobody has to wait for that.
+    tokio::spawn(async move { future::join_all(dropped.iter().map(|program| program.retire())).await });
     StatusCode::NO_CONTENT
 }
 
@@ -127,10 +124,16 @@ async fn handle(State(runner): State<Arc<Runner>>, Path(name): Path<String>, hea
         }
         match method.as_str() {
             "initialize" => {
+                let mut greeting = greeting.clone();
+                settle_version(&mut greeting, message.get("params").and_then(|params| params.get("protocolVersion")));
                 return Json(json!({ "jsonrpc": "2.0", "id": message.get("id"), "result": greeting })).into_response();
             }
             // The one handshake the process needs already happened.
             "notifications/initialized" => return StatusCode::ACCEPTED.into_response(),
+            "notifications/cancelled" => {
+                process.cancel(message);
+                return StatusCode::ACCEPTED.into_response();
+            }
             _ => {}
         }
     }
@@ -147,6 +150,15 @@ async fn handle(State(runner): State<Arc<Runner>>, Path(name): Path<String>, hea
     match call.answer().await {
         Some(answer) => Json(answer).into_response(),
         None => (StatusCode::BAD_GATEWAY, "the program stopped before it answered").into_response(),
+    }
+}
+
+/// Settles on the older of two protocol versions. Clients hang up when they are offered one they do not know.
+fn settle_version(greeting: &mut Value, wanted: Option<&Value>) {
+    if let Some(wanted) = wanted.and_then(Value::as_str)
+        && greeting["protocolVersion"].as_str().is_some_and(|offered| wanted < offered)
+    {
+        greeting["protocolVersion"] = wanted.into();
     }
 }
 

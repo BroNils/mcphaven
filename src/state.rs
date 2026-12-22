@@ -1,11 +1,18 @@
-use std::sync::{
-    Arc,
-    atomic::{AtomicBool, Ordering},
+use std::{
+    mem,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
 };
 
 use anyhow::Context;
 use arc_swap::{ArcSwap, Guard};
-use tokio::{sync::Mutex, task};
+use reqwest::redirect;
+use tokio::{
+    sync::{Mutex, MutexGuard},
+    task,
+};
 
 use crate::{
     admin::Sessions,
@@ -24,7 +31,7 @@ pub struct Haven {
     pub sessions: Sessions,
     pub logins: PendingLogins,
     registry: ArcSwap<Registry>,
-    store: Mutex<Arc<Store>>,
+    store: Arc<Mutex<Store>>,
     runner_online: AtomicBool,
 }
 
@@ -36,6 +43,7 @@ impl Haven {
             .connect_timeout(std::time::Duration::from_secs(10))
             .tcp_nodelay(true)
             .http2_adaptive_window(true)
+            .redirect(redirect::Policy::custom(follow))
             .build()?;
         let runner = config.runner_url.clone().zip(config.runner_token.clone());
         Ok(Arc::new(Self {
@@ -43,7 +51,7 @@ impl Haven {
             sessions: Sessions::new(&config),
             logins: PendingLogins::default(),
             registry: ArcSwap::from_pointee(registry),
-            store: Mutex::new(Arc::new(store)),
+            store: Arc::new(Mutex::new(store)),
             runner_online: AtomicBool::new(false),
             http,
             config,
@@ -63,8 +71,9 @@ impl Haven {
         self.runner_online.load(Ordering::Relaxed)
     }
 
-    pub fn set_runner_online(&self, online: bool) {
-        self.runner_online.store(online, Ordering::Relaxed);
+    /// Returns what it was before.
+    pub fn set_runner_online(&self, online: bool) -> bool {
+        self.runner_online.swap(online, Ordering::Relaxed)
     }
 
     pub fn server(&self, name: &str) -> Result<Arc<Server>, ApiError> {
@@ -72,26 +81,55 @@ impl Haven {
     }
 
     /// Changes the configuration. The new state is on disk before anyone can see it.
-    pub async fn update<T>(&self, change: impl FnOnce(&mut Registry) -> Result<T, ApiError>) -> Result<T, ApiError> {
-        let store = self.store.lock().await;
+    pub async fn update<T>(self: &Arc<Self>, change: impl FnOnce(&mut Registry) -> Result<T, ApiError>) -> Result<T, ApiError> {
+        let store = Arc::clone(&self.store).lock_owned().await;
         let mut next = Registry::clone(&self.registry.load());
         let outcome = change(&mut next)?;
-        let next = Arc::new(next);
-        save(&store, &next).await?;
-        self.registry.store(next);
+        let haven = Arc::clone(self);
+        // Everything that must not be separated happens in there, because the request behind this call can be cancelled
+        // at any `await`, and the blocking task cannot.
+        let saved = task::spawn_blocking(move || {
+            store.save(&next)?;
+            haven.registry.store(Arc::new(next));
+            anyhow::Ok(())
+        });
+        saved.await.map_err(anyhow::Error::from)?.context("cannot save the state")?;
         Ok(outcome)
     }
 
     /// Stores new tokens. They take effect even when the disk fails, because the old ones may already be spent.
-    pub async fn save_credentials(&self, server: &Server, credentials: Option<Arc<Credentials>>) -> anyhow::Result<()> {
-        let store = self.store.lock().await;
+    ///
+    /// The caller holds the server's `renewal` lock, so that a renewal that is under way cannot undo this.
+    pub async fn save_credentials(
+        self: &Arc<Self>,
+        server: &Server,
+        credentials: Option<Arc<Credentials>>,
+        _turn: &MutexGuard<'_, ()>,
+    ) -> anyhow::Result<()> {
+        let store = Arc::clone(&self.store).lock_owned().await;
         server.live.set_needs_login(false);
         server.live.credentials.store(credentials);
-        save(&store, &self.registry.load_full()).await
+        let registry = self.registry.load_full();
+        task::spawn_blocking(move || store.save(&registry)).await?.context("cannot save the state")
+    }
+
+    /// Waits until everything is saved, and lets nothing new begin. A renewal that is cut off loses its login, because
+    /// the login server has already replaced the refresh token.
+    pub async fn settle(&self) {
+        for server in self.registry_owned().servers.values() {
+            mem::forget(server.live.renewal.lock().await);
+        }
+        mem::forget(self.store.lock().await);
     }
 }
 
-async fn save(store: &Arc<Store>, registry: &Arc<Registry>) -> anyhow::Result<()> {
-    let (store, registry) = (Arc::clone(store), Arc::clone(registry));
-    task::spawn_blocking(move || store.save(&registry)).await?.context("cannot save the state")
+/// Redirects stay with the server that sends them: following one elsewhere would hand over the request together with its
+/// API key. Only documents that are public anyway may live on another host.
+fn follow(attempt: redirect::Attempt<'_>) -> redirect::Action {
+    let Some(from) = attempt.previous().last() else { return attempt.stop() };
+    if from.origin() != attempt.url().origin() && !from.path().starts_with("/.well-known/") {
+        let elsewhere = format!("it redirects to {}. Use that address if you trust it", attempt.url());
+        return attempt.error(elsewhere);
+    }
+    if attempt.previous().len() > 5 { attempt.error("it redirects in circles") } else { attempt.follow() }
 }

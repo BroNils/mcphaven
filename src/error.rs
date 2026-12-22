@@ -14,6 +14,8 @@ pub enum ApiError {
     Unauthorized,
     #[error("Wrong password.")]
     WrongPassword,
+    #[error("Too many attempts at once. Try again in a moment.")]
+    TooManyAttempts,
     #[error("There is no server named “{0}”.")]
     UnknownServer(String),
     #[error("{0}")]
@@ -27,6 +29,7 @@ impl ApiError {
         match self {
             Self::Invalid(_) => StatusCode::UNPROCESSABLE_ENTITY,
             Self::Unauthorized | Self::WrongPassword => StatusCode::UNAUTHORIZED,
+            Self::TooManyAttempts => StatusCode::TOO_MANY_REQUESTS,
             Self::UnknownServer(_) => StatusCode::NOT_FOUND,
             Self::Upstream(_) => StatusCode::BAD_GATEWAY,
             Self::Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,

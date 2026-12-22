@@ -21,12 +21,20 @@ const MODERN: &str = "2026-07-28";
 /// The first start of a local server downloads its package.
 const PATIENCE: Duration = Duration::from_secs(90);
 const MOST_PAGES: usize = 20;
+/// For all answers of one check together. The largest servers describe their tools in a few hundred kilobytes.
+const LARGEST_CHECK: usize = 4 * 1024 * 1024;
 
 #[derive(Serialize)]
 pub struct Probe {
     pub checked_at: u64,
     #[serde(flatten)]
     pub outcome: Outcome,
+}
+
+impl Probe {
+    pub fn has_failed(&self) -> bool {
+        matches!(self.outcome, Outcome::Failed { .. })
+    }
 }
 
 #[derive(Serialize)]
@@ -56,7 +64,7 @@ pub async fn run(haven: &Arc<Haven>, server: &Arc<Server>) {
 }
 
 async fn look(haven: &Arc<Haven>, server: &Arc<Server>) -> anyhow::Result<Outcome> {
-    let mut session = Session { haven, server, headers: HeaderMap::new(), meta: json!({}) };
+    let mut session = Session { haven, server, headers: HeaderMap::new(), meta: json!({}), budget: LARGEST_CHECK };
     let client = json!({ "name": "mcphaven", "version": env!("CARGO_PKG_VERSION") });
     let hello = json!({ "protocolVersion": LEGACY, "capabilities": {}, "clientInfo": client });
     let about = match session.call("initialize", hello).await? {
@@ -100,6 +108,8 @@ struct Session<'a> {
     server: &'a Arc<Server>,
     headers: HeaderMap,
     meta: Value,
+    /// How many more bytes the server may send.
+    budget: usize,
 }
 
 impl Session<'_> {
@@ -117,9 +127,9 @@ impl Session<'_> {
             self.headers.insert("mcp-session-id", session.clone());
         }
         if status == StatusCode::BAD_GATEWAY && matches!(self.server.spec.transport, Transport::Local { .. }) {
-            bail!("{}", answer.text().await?);
+            bail!("{}", String::from_utf8_lossy(&util::read_at_most(answer, self.budget).await?));
         }
-        let mut message = match read_message(answer).await {
+        let mut message = match read_message(answer, &mut self.budget).await {
             Ok(message) => message,
             Err(_) if !status.is_success() => return Ok(Err(format!("the server answered {status}"))),
             Err(error) => return Err(error),
@@ -144,21 +154,28 @@ impl Session<'_> {
 }
 
 /// Reads the reply to a request from a plain JSON body or from an event stream that may stay open afterwards.
-async fn read_message(answer: reqwest::Response) -> anyhow::Result<Value> {
+async fn read_message(answer: reqwest::Response, budget: &mut usize) -> anyhow::Result<Value> {
     let content_type = answer.headers().get(header::CONTENT_TYPE).and_then(|value| value.to_str().ok()).unwrap_or("");
     if !content_type.starts_with("text/event-stream") {
-        return answer.json().await.context("the server did not answer with MCP");
+        let body = util::read_at_most(answer, *budget).await?;
+        *budget -= body.len();
+        return serde_json::from_slice(&body).context("the server did not answer with MCP");
     }
     let mut stream = answer.bytes_stream();
-    let mut buffer = Vec::new();
+    let mut line = Vec::new();
     while let Some(chunk) = stream.next().await {
-        buffer.extend_from_slice(&chunk?);
-        while let Some(end) = buffer.iter().position(|&byte| byte == b'\n') {
-            let line: Vec<u8> = buffer.drain(..=end).collect();
+        let chunk = chunk?;
+        *budget = budget.checked_sub(chunk.len()).context("the server sends too much")?;
+        for part in chunk.split_inclusive(|&byte| byte == b'\n') {
+            line.extend_from_slice(part);
+            if !part.ends_with(b"\n") {
+                continue;
+            }
             let message = line.strip_prefix(b"data:").and_then(|data| serde_json::from_slice::<Value>(data).ok());
             if let Some(message) = message.filter(|message| message.get("result").or(message.get("error")).is_some()) {
                 return Ok(message);
             }
+            line.clear();
         }
     }
     bail!("the server hung up without an answer")

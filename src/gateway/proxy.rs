@@ -19,7 +19,7 @@ use crate::{
 };
 
 /// Large enough for tools that take files as base64, small enough that a mistake cannot exhaust the memory.
-const LARGEST_REQUEST: usize = 32 * 1024 * 1024;
+pub const LARGEST_REQUEST: usize = 32 * 1024 * 1024;
 const ACCEL_BUFFERING: HeaderName = HeaderName::from_static("x-accel-buffering");
 
 pub async fn handle(
@@ -99,7 +99,9 @@ pub async fn forward(
     request_headers.extend(target.headers);
     let send = |authorization: Option<HeaderValue>| {
         let mut headers = request_headers.clone();
-        headers.extend(authorization.map(|value| (header::AUTHORIZATION, value)));
+        if let Some(authorization) = authorization {
+            headers.insert(header::AUTHORIZATION, authorization);
+        }
         haven.http.request(method.clone(), target.url.clone()).headers(headers).body(request_body.clone()).send()
     };
 
@@ -109,15 +111,23 @@ pub async fn forward(
     }
     let answer = send(credentials.as_ref().map(|credentials| credentials.header())).await.map_err(|error| explain(&error))?;
     if answer.status() != StatusCode::UNAUTHORIZED {
+        if answer.status().is_success() && server.live.needs_login() {
+            server.live.set_needs_login(false);
+        }
         return Ok(answer);
     }
     // The server may have revoked a token that still looked valid.
-    if let Some(rejected) = credentials.filter(|credentials| credentials.can_renew())
-        && let Ok(renewed) = oauth::renew(haven, server, &rejected).await
-    {
-        let answer = send(Some(renewed.header())).await.map_err(|error| explain(&error))?;
-        server.live.set_needs_login(answer.status() == StatusCode::UNAUTHORIZED);
-        return Ok(answer);
+    if let Some(rejected) = credentials.filter(|credentials| credentials.can_renew()) {
+        match oauth::renew(haven, server, &rejected).await {
+            Ok(renewed) => {
+                let answer = send(Some(renewed.header())).await.map_err(|error| explain(&error))?;
+                server.live.set_needs_login(answer.status() == StatusCode::UNAUTHORIZED);
+                return Ok(answer);
+            }
+            // The login server is out of reach, which says nothing about the login.
+            Err(error) if !server.live.needs_login() => return Err(error),
+            Err(_) => {}
+        }
     }
     server.live.set_needs_login(true);
     Ok(answer)
@@ -130,7 +140,11 @@ fn explain(error: &reqwest::Error) -> anyhow::Error {
         cause = deeper;
     }
     let host = error.url().and_then(Url::host_str).unwrap_or("the server");
-    let step = if error.is_connect() { "cannot connect to" } else { "lost the connection to" };
+    let step = match () {
+        () if error.is_connect() => "cannot connect to",
+        () if error.is_redirect() => "cannot use",
+        () => "lost the connection to",
+    };
     anyhow::anyhow!("{step} {host}: {cause}")
 }
 

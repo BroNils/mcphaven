@@ -18,6 +18,8 @@ services:
     cap_drop: [ALL]
     security_opt: ["no-new-privileges:true"]
     mem_limit: 256m
+    # A token renewal under way has to be saved, or that login is lost.
+    stop_grace_period: 30s
     logging: &logging
       options: { max-size: 5m, max-file: "2" }
 

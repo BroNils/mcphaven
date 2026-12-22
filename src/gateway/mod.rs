@@ -7,5 +7,5 @@ mod headers;
 mod proxy;
 mod stats;
 
-pub use proxy::{Target, forward, handle};
+pub use proxy::{LARGEST_REQUEST, Target, forward, handle};
 pub use stats::{Stats, Summary};
