@@ -1,6 +1,6 @@
 //! Searches the official MCP registry, so that people can pick a server instead of looking for its address.
 
-use std::{collections::BTreeMap, time::Duration};
+use std::{cmp::Reverse, collections::BTreeMap, time::Duration};
 
 use anyhow::Context;
 use serde::{Deserialize, Serialize};
@@ -14,7 +14,10 @@ use crate::{
 };
 
 const LARGEST_ANSWER: usize = 4 * 1024 * 1024;
-const RESULTS: &str = "30";
+/// The registry sorts by name and knows no better or worse, so more is read than shown.
+const PAGE: &str = "100";
+const MOST_PAGES: usize = 3;
+const RESULTS: usize = 20;
 
 /// A server from the registry, ready to be added.
 #[derive(Serialize)]
@@ -39,6 +42,14 @@ struct Field {
 #[derive(Deserialize)]
 struct Answer {
     servers: Vec<Listed>,
+    #[serde(default)]
+    metadata: Metadata,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Metadata {
+    next_cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -107,13 +118,42 @@ struct Input {
 }
 
 pub async fn search(haven: &Haven, words: &str) -> anyhow::Result<Vec<Entry>> {
-    let mut address = haven.config.catalog_url.join("v0.1/servers")?;
-    address.query_pairs_mut().append_pair("search", words).append_pair("version", "latest").append_pair("limit", RESULTS);
-    let answer = haven.http.get(address).timeout(Duration::from_secs(15)).send().await.context("cannot reach the catalog")?;
-    let answer = util::read_at_most(answer.error_for_status()?, LARGEST_ANSWER).await?;
-    let answer: Answer = serde_json::from_slice(&answer).context("the catalog sent something unexpected")?;
     let has_runner = haven.runner.is_some();
-    Ok(answer.servers.into_iter().filter_map(|listed| entry(listed.server, has_runner)).collect())
+    let mut found = Vec::new();
+    let mut cursor: Option<String> = None;
+    for _ in 0..MOST_PAGES {
+        let mut address = haven.config.catalog_url.join("v0.1/servers")?;
+        address.query_pairs_mut().append_pair("search", words).append_pair("version", "latest").append_pair("limit", PAGE);
+        if let Some(cursor) = &cursor {
+            address.query_pairs_mut().append_pair("cursor", cursor);
+        }
+        let answer = haven.http.get(address).timeout(Duration::from_secs(10)).send().await.context("cannot reach the catalog")?;
+        let answer = util::read_at_most(answer.error_for_status()?, LARGEST_ANSWER).await?;
+        let answer: Answer = serde_json::from_slice(&answer).context("the catalog sent something unexpected")?;
+        found.extend(answer.servers.into_iter().filter_map(|listed| entry(listed.server, has_runner)));
+        cursor = answer.metadata.next_cursor.filter(|cursor| !cursor.is_empty());
+        if cursor.is_none() {
+            break;
+        }
+    }
+    found.sort_by_key(|entry| Reverse(relevance(entry, words)));
+    found.truncate(RESULTS);
+    Ok(found)
+}
+
+/// Whoever looks for a service most likely wants the server its maker publishes.
+fn relevance(entry: &Entry, words: &str) -> u8 {
+    let words = slug(words);
+    let namespace = entry.publisher.split('/').next().unwrap_or_default();
+    // `com.notion` belongs to notion.com, and `io.github.notion` to the account of that name.
+    let owner = namespace.strip_prefix("io.github.").or_else(|| namespace.split('.').nth(1)).unwrap_or_default();
+    let title = slug(&entry.title);
+    match () {
+        () if slug(owner) == words => 3,
+        () if title == words => 2,
+        () if title.contains(&words) => 1,
+        () => 0,
+    }
 }
 
 fn entry(server: Described, has_runner: bool) -> Option<Entry> {
@@ -208,6 +248,20 @@ mod tests {
         let transport = Transport::Http { url: "https://example.com/mcp".parse().unwrap(), headers, client: None };
         assert_eq!(entry.draft, Draft { name: "the-thing".into(), transport });
         assert_eq!((entry.fields[0].required, entry.website), (true, None));
+    }
+
+    #[test]
+    fn the_maker_of_a_service_comes_first() {
+        let named = |name: &str, title: &str| {
+            let remotes = json!([{ "type": "streamable-http", "url": "https://a.example" }]);
+            read(json!({ "name": name, "title": title, "description": "", "remotes": remotes })).unwrap()
+        };
+        let score = |name, title| relevance(&named(name, title), "Notion");
+        assert_eq!([score("com.notion/mcp", "x"), score("io.github.notion/y", "x")], [3, 3]);
+        assert_eq!(
+            [score("ai.other/a", "Notion"), score("ai.other/b", "Better Notion"), score("ai.other/notion", "x")],
+            [2, 1, 0]
+        );
     }
 
     #[test]

@@ -17,7 +17,7 @@
     <span>{text.address}</span>
     <input class="code" type="url" required bind:value={form.url} />
   </label>
-  <Secrets bind:secrets={form.secrets} title={text.headers} hint={text.headersHint} add={text.addHeader} />
+  <Secrets bind:secrets={form.secrets} fields={form.fields} title={text.headers} hint={text.headersHint} add={text.addHeader} />
   {#if saved}
     <details>
       <summary>{text.advanced}</summary>
@@ -37,7 +37,7 @@
     <span>{text.command}</span>
     <input class="code" required spellcheck="false" autocapitalize="off" bind:value={form.command} />
   </label>
-  <Secrets bind:secrets={form.secrets} title={text.variables} hint={text.variablesHint} add={text.addVariable} />
+  <Secrets bind:secrets={form.secrets} fields={form.fields} title={text.variables} hint={text.variablesHint} add={text.addVariable} />
 {/if}
 
 <style>

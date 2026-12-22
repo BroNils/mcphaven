@@ -1,19 +1,24 @@
 <script lang="ts">
-  import { api, type Server } from '../lib/api';
+  import { api, type HavenState, type Server } from '../lib/api';
   import { ServerForm } from '../lib/form.svelte';
   import { goTo, haven, serverPath, statusOf } from '../lib/haven.svelte';
-  import { claudeCommand } from '../lib/snippets';
+  import { addressWithKey, claudeCommand, opens } from '../lib/snippets';
   import { ago, duration, number, text } from '../lib/text';
   import Confirm from './Confirm.svelte';
   import Copyable from './Copyable.svelte';
+  import Failures from './Failures.svelte';
+  import Login from './Login.svelte';
   import ProgramLog from './ProgramLog.svelte';
   import ServerFields from './ServerFields.svelte';
   import Tools from './Tools.svelte';
 
-  const { server, endpoint }: { server: Server; endpoint: string } = $props();
+  const { server, haven: all }: { server: Server; haven: HavenState } = $props();
+  const { endpoint, keys, has_browser } = $derived(all);
   const status = $derived(statusOf(server));
   const isLocal = $derived(server.transport.kind === 'local');
   const { name } = $derived(server);
+  /** The one chosen on the overview, unless it is for other servers. */
+  const key = $derived([haven.key, ...keys].find((key) => key && opens(key, server)));
 
   // The page is created anew for every server, so the form starts from the current settings and then belongs to
   // the person: updates that arrive while they type must not overwrite it.
@@ -60,7 +65,7 @@
       <span class="soft">{server.probe.title} {server.probe.version ?? ''}</span>
     {/if}
   </p>
-  {#if status === 'login'}
+  {#if server.needs_login}
     <p>{text.loginText}</p>
   {:else if status === 'failed' && server.probe?.outcome === 'failed'}
     <p class="reason">{server.probe.reason}</p>
@@ -73,7 +78,7 @@
     {#if status === 'off'}
       <button class="button primary" disabled={!!busy} onclick={() => run('on', () => api.edit(name, { enabled: true }))}>{text.turnOn}</button>
     {:else}
-      {#if status === 'login'}
+      {#if server.needs_login}
         <button class="button primary" disabled={!!busy} onclick={logIn}>{busy === 'login' ? text.openingLogin : text.logIn}</button>
       {/if}
       <button class="button" disabled={!!busy} onclick={() => run('check', () => api.check(name))}>
@@ -90,16 +95,21 @@
   </div>
 </header>
 
-{#if status !== 'off'}
+{#if server.login_page && server.enabled}
+  <Login {name} page={server.login_page} hasBrowser={has_browser} />
+{/if}
+
+{#if status !== 'off' && key}
   <section>
     <h2>{text.use}</h2>
-    <Copyable label={text.address} value={endpoint + name} {endpoint} />
-    <Copyable label={text.forClaude} value={claudeCommand(server, endpoint)} {endpoint} />
+    <Copyable label={text.forClaude} value={claudeCommand(server, endpoint, key)} secret={key.secret} />
+    <p class="soft">{text.addressOnly}</p>
+    <Copyable label={text.address} value={addressWithKey(endpoint, key, name)} secret={key.secret} />
   </section>
 {/if}
 
 {#if server.probe?.outcome === 'ready' && server.enabled}
-  <Tools tools={server.probe.tools} />
+  <Tools {name} tools={server.probe.tools} hidden={server.hidden_tools} />
 {/if}
 
 <section>
@@ -110,6 +120,9 @@
     <div><dt>{text.median}</dt><dd>{server.stats.median_ms === null ? '–' : duration(server.stats.median_ms)}</dd></div>
     <div><dt>{text.lastUsed}</dt><dd>{server.stats.last_used === null ? text.never : ago(server.stats.last_used)}</dd></div>
   </dl>
+  {#if server.failures.length}
+    <Failures failures={server.failures} />
+  {/if}
 </section>
 
 {#if isLocal}

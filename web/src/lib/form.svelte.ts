@@ -1,6 +1,6 @@
 import type { Secret } from '../components/Secrets.svelte';
 import { secretsToEdit } from '../components/Secrets.svelte';
-import type { Draft, SecretEdits, Server, Transport } from './api';
+import type { CatalogEntry, Draft, Field, SecretEdits, Server, Transport } from './api';
 
 /** The fields of a server while a person edits them. */
 export class ServerForm {
@@ -14,6 +14,8 @@ export class ServerForm {
   constructor(
     source: Draft | Server,
     readonly kind: Transport['kind'],
+    /** What the catalog says about headers and variables. */
+    readonly fields: Field[] = [],
   ) {
     this.name = source.name;
     if ('transport' in source) {
@@ -27,6 +29,7 @@ export class ServerForm {
   }
 
   static fromDraft = (draft: Draft) => new ServerForm(draft, draft.kind);
+  static fromCatalog = ({ draft, fields }: CatalogEntry) => new ServerForm(draft, draft.kind, fields);
   static fromServer = (server: Server) => new ServerForm(server, server.transport.kind);
 
   #names = (transport: Transport) => (transport.kind === 'http' ? transport.headers : transport.env);

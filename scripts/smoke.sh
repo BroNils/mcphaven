@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# Sets the published images up the way the README says, and lets them run one npx and one uvx server.
+# Sets the published images up the way the README says, lets them run one npx and one uvx server, and opens a page in the
+# built-in browser.
 # Usage: MCPHAVEN_VERSION=<tag> scripts/smoke.sh
 set -euo pipefail
 
@@ -29,6 +30,23 @@ for _ in $(seq 60); do
 done
 jq '.servers[] | {name, probe: {outcome: .probe.outcome, reason: .probe.reason, tools: (.probe.tools // [] | length)}}' <<< "$state"
 [ "${ready:-}" = yes ]
+
+# Every program has a user of its own, who sees neither the files of the others nor the runner's token.
+as() { docker compose exec -T --user "$1" runner "${@:2}" > /dev/null 2>&1; }
+read -r -d '' one one_home other other_home _ < <(docker compose exec -T runner sh -c 'stat -c "%u %n" /programs/*/' && printf '\0')
+[ "$one" -ge 20000 ] && [ "$other" -ge 20000 ] && [ "$one" != "$other" ]
+as "$one" ls "$one_home"
+as "$other" ls "$other_home"
+if as "$one" ls "$other_home" || as "$one" cat /proc/1/environ || as "$one" ls /programs; then
+  echo "a program can see what is not its own" >&2
+  exit 1
+fi
+
+api "$gateway/api/browser" -d '{"url":"http://haven:8080/","width":800,"height":600}'
+timeout 15 curl -sN -H "cookie: $cookie" "$gateway/api/browser/screen" > screen || true
+grep -qa '"title":"mcphaven"' screen
+grep -qa JFIF screen
+api "$gateway/api/browser" -X DELETE
 
 # What was set up has to survive a restart.
 docker compose restart

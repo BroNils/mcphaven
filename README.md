@@ -13,10 +13,14 @@ Many MCP servers want a login, and many of them hand out refresh tokens that wor
 mcphaven is the only one that holds the login. It renews tokens for everybody, saves each new one before anyone can lose it, and passes the traffic through.
 
 - **Servers on the internet**, with OAuth, an API key or nothing at all.
-- **Local servers** started with `npx` or `uvx`. They run in a container of their own, start when somebody needs them and stop when nobody does.
-- **No configuration files.** Paste an address, a command or the JSON from the documentation.
+- **Local servers** started with `npx` or `uvx`. They run in a container of their own, each as a separate user, start when somebody needs them and stop when nobody does.
+- **Logins you can see.** When a local server wants you to log in, its page opens in a browser inside the dashboard, or in your own. No copying of tokens out of configuration files.
+- **A key for every client.** Limit it to some servers, and replace it without disturbing the others.
+- **Only the tools you want.** Hide the rest, and clients neither see nor load them.
+- **A message when something breaks**, on Discord, Slack, Telegram, ntfy or your own webhook, before you need the server.
+- **No configuration files.** Paste an address, a command or the JSON from the documentation, or pick a server from the public MCP registry.
 - **Old and new clients side by side.** Traffic is forwarded byte for byte, whichever version of the protocol it uses.
-- **Small and fast.** One static binary, about 30 MB of memory, about 20 µs added per request.
+- **Small and fast.** One static binary, about 30 MB of memory for the gateway, about 20 µs added per request.
 
 ## Set it up
 
@@ -34,21 +38,22 @@ mcphaven now listens on `127.0.0.1:3220`. Put a reverse proxy with HTTPS in fron
 
 **Behind Cloudflare?** Set the DNS record to "DNS only". Bot Fight Mode, which many zones have switched on, challenges requests from data centers. That blocks cloud sessions and also login servers, which look up `/oauth/client.json` before they show their login page.
 
-Every server gets an address like `https://mcp.example.com/mcp/<key>/<name>`. The dashboard shows how to use it.
+Every server gets an address like `https://mcp.example.com/mcp/<name>`, and clients send their key as `Authorization: Bearer <key>`. The dashboard has the finished command for every server. For clients that take an address and nothing else, `https://mcp.example.com/mcp/<key>/<name>` works as well.
 
-`https://mcp.example.com/mcp/<key>/` lists all of them as an MCP configuration. A script can pass it on at every start, and servers you add later are simply there:
+`https://mcp.example.com/mcp/` lists all servers of a key as an MCP configuration. A script can pass it on at every start, and servers you add later are simply there:
 
 ```sh
-claude --mcp-config "$(curl -fsS https://mcp.example.com/mcp/<key>/)"
+claude --mcp-config "$(curl -fsS -H "Authorization: Bearer $KEY" https://mcp.example.com/mcp/)"
 ```
 
 ## Who can use it
 
-- Whoever knows the **key** in the address can use your servers. Treat an address like a password. If one leaks, replace the key in the dashboard; all old addresses stop working at once.
+- Whoever has a **key** can use the servers it opens. Give every client its own. If one leaks, replace it in the settings; the others keep working. Prefer the header to the address, because programs write addresses into their logs.
 - The **dashboard** needs the password from `.env`.
 - Logins, API keys and the server list are stored encrypted. The key for that is `MCPHAVEN_SECRET` in `.env`.
 - When you complete a login, the server you started it for receives the token. Add only servers you trust, and check which site asks you to log in.
-- Local servers are other people's programs. They cannot see your logins, but they can use the internet, and they can read each other's variables. Add only what you would also run on your own machine.
+- Local servers are other people's programs. They cannot see your logins or the files and variables of each other, but they can use the internet. Add only what you would also run on your own machine.
+- The built-in browser forgets everything when you close it. Chromium's own sandbox does not work in a container without extra rights, so the container is the sandbox: use it to log in, not to browse.
 
 ## Settings
 
@@ -64,9 +69,9 @@ All of them live in `.env`. Run `docker compose up -d` after a change.
 | `MCPHAVEN_IDLE_SECONDS` | A local server stops after this long without a request. Default `1800`. |
 | `MCPHAVEN_RUNNER_MEMORY` | Memory for all local servers together. Default `1g`. |
 
-**Update:** `docker compose pull && docker compose up -d --wait`
+**Update:** `sh setup.sh && docker compose pull && docker compose up -d --wait`. Coming from 0.1, download `compose.yml` and `setup.sh` again first.
 
-**Back up:** the `data` volume together with `.env`. One is useless without the other.
+**Back up:** download a backup in the settings and keep it together with `.env`. One is useless without the other. Logins of servers whose refresh tokens change with every use have to be repeated after a restore. The state each of the last 14 days started with is also in the `data` volume, under `earlier/`. Files of local servers are in the `programs` volume and not part of the backup.
 
 ## What it does not do
 

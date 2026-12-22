@@ -4,6 +4,7 @@
   import { goTo, haven, serverPath } from '../lib/haven.svelte';
   import { presets } from '../lib/presets';
   import { language, text } from '../lib/text';
+  import Catalog from './Catalog.svelte';
   import ServerFields from './ServerFields.svelte';
 
   let pasted = $state('');
@@ -61,6 +62,7 @@
       {/each}
     </ul>
   </section>
+  <Catalog choose={(entry) => (forms = [ServerForm.fromCatalog(entry)])} />
 {:else}
   <div>
     <h1>{text.review}</h1>

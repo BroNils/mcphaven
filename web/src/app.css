@@ -47,7 +47,8 @@ ul,
 dl,
 dd,
 pre,
-fieldset {
+fieldset,
+legend {
   margin: 0;
   padding: 0;
   border: 0;
@@ -82,6 +83,7 @@ p {
 
 button,
 input,
+select,
 textarea {
   font: inherit;
   color: inherit;
@@ -156,6 +158,7 @@ pre {
 
 .field {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: 0.25rem;
 }
 
@@ -168,9 +171,11 @@ legend {
 fieldset small {
   color: var(--ink-soft);
   font-size: 0.875rem;
+  overflow-wrap: anywhere;
 }
 
 input,
+select,
 textarea {
   width: 100%;
   min-height: 2.5rem;
@@ -178,6 +183,14 @@ textarea {
   border: 1px solid var(--line-strong);
   border-radius: var(--radius);
   background: var(--raised);
+}
+
+input:is([type='checkbox'], [type='radio']) {
+  flex: none;
+  width: 1.125rem;
+  height: 1.125rem;
+  min-height: 0;
+  margin: 0;
 }
 
 textarea {
@@ -198,7 +211,8 @@ textarea::placeholder {
 
 @media (pointer: coarse) {
   .button,
-  input {
+  select,
+  input:not([type='checkbox'], [type='radio']) {
     min-height: 2.75rem;
   }
 }

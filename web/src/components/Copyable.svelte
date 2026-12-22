@@ -4,12 +4,12 @@
   interface Props {
     value: string;
     label: string;
-    endpoint: string;
+    secret: string;
   }
-  const { value, label, endpoint }: Props = $props();
+  const { value, label, secret }: Props = $props();
 
   // The key opens every server, so it is copied but not displayed: screens get shared and photographed.
-  const shown = $derived(value.replaceAll(endpoint, endpoint.replace(/[^/]+\/$/, '••••••/')));
+  const shown = $derived(value.replaceAll(secret, '••••••'));
   let copied = $state(false);
 
   async function copy() {

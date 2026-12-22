@@ -4,6 +4,7 @@
   import Overview from './components/Overview.svelte';
   import Quay from './components/Quay.svelte';
   import ServerPage from './components/ServerPage.svelte';
+  import Settings from './components/Settings.svelte';
   import SignIn from './components/SignIn.svelte';
   import { goTo, haven } from './lib/haven.svelte';
   import { text } from './lib/text';
@@ -32,9 +33,11 @@
       {/if}
       {#if haven.route.page === 'add'}
         <AddServer />
+      {:else if haven.route.page === 'settings'}
+        <Settings state={haven.state} />
       {:else if server}
         {#key server.name}
-          <ServerPage {server} endpoint={haven.state.endpoint} />
+          <ServerPage {server} haven={haven.state} />
         {/key}
       {:else}
         <Overview state={haven.state} />

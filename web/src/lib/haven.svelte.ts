@@ -1,10 +1,10 @@
-import { ApiError, api, type HavenState, type Server } from './api';
+import { ApiError, api, type HavenState, type Key, type Server } from './api';
 
 export type Status = 'ready' | 'login' | 'failed' | 'checking' | 'off';
 
 export function statusOf(server: Server): Status {
   if (!server.enabled) return 'off';
-  if (server.needs_login) return 'login';
+  if (server.needs_login || server.login_page) return 'login';
   if (!server.probe) return 'checking';
   return server.probe.outcome;
 }
@@ -12,7 +12,7 @@ export function statusOf(server: Server): Status {
 /** The page is in the address, so the back button and links to a server work. */
 function pageFromAddress() {
   const [page = '', name = ''] = location.hash.replace(/^#\/?/, '').split('/');
-  if (page === 'add') return { page: 'add' as const, name: '' };
+  if (page === 'add' || page === 'settings') return { page, name: '' } as const;
   if (page === 'server' && name) return { page: 'server' as const, name: decodeURIComponent(name) };
   return { page: 'overview' as const, name: '' };
 }
@@ -23,6 +23,8 @@ class Haven {
   offline = $state(false);
   problem = $state('');
   route = $state.raw(pageFromAddress());
+  /** Name of the key that addresses and commands are shown for. */
+  #key = $state('');
   #timer: ReturnType<typeof setTimeout> | undefined;
 
   constructor() {
@@ -40,6 +42,14 @@ class Haven {
     const name = query.get('server');
     history.replaceState(null, '', name ? `/#/server/${name}` : '/');
     this.route = pageFromAddress();
+  }
+
+  get key(): Key | undefined {
+    return this.state?.keys.find((key) => key.name === this.#key) ?? this.state?.keys[0];
+  }
+
+  set key(key: Key | undefined) {
+    this.#key = key?.name ?? '';
   }
 
   refresh = async () => {

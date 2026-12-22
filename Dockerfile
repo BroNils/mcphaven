@@ -1,4 +1,5 @@
-# Two images: `haven` is the gateway with its dashboard, `runner` starts local servers and brings Node.js and uv along.
+# Three images: `haven` is the gateway with its dashboard, `runner` starts local servers and brings Node.js and uv along,
+# `browser` is the browser that the dashboard shows for their logins.
 
 FROM --platform=$BUILDPLATFORM node:26-alpine AS web
 WORKDIR /web
@@ -31,10 +32,23 @@ FROM node:26-trixie-slim AS runner
 RUN apt-get update && apt-get install --yes --no-install-recommends ca-certificates git python3 && rm -rf /var/lib/apt/lists/*
 COPY --from=ghcr.io/astral-sh/uv:0.14.0 /uv /uvx /usr/local/bin/
 COPY --from=build /src/target/release/mcphaven /usr/local/bin/mcphaven
+# Programs that want to open a browser reach the dashboard instead.
+RUN ln -s mcphaven /usr/local/bin/xdg-open && mkdir /programs
+VOLUME /programs
 ENV npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false
-USER node
-WORKDIR /home/node
+# Root, because it gives every program a user of its own. No program runs as root.
+WORKDIR /programs
 EXPOSE 8081
 HEALTHCHECK --interval=30s --timeout=5s --start-period=5s CMD ["mcphaven", "healthcheck", "http://127.0.0.1:8081/healthz"]
 ENTRYPOINT ["mcphaven"]
 CMD ["runner"]
+
+FROM debian:trixie-slim AS browser
+RUN apt-get update && apt-get install --yes --no-install-recommends chromium fonts-liberation fonts-noto-core \
+  && rm -rf /var/lib/apt/lists/* && useradd --create-home browser
+COPY --from=build /src/target/release/mcphaven /usr/local/bin/mcphaven
+USER browser
+EXPOSE 8082
+HEALTHCHECK --interval=30s --timeout=5s --start-period=5s CMD ["mcphaven", "healthcheck", "http://127.0.0.1:8082/healthz"]
+ENTRYPOINT ["mcphaven"]
+CMD ["browser"]

@@ -11,6 +11,8 @@ services:
       MCPHAVEN_PASSWORD: ${MCPHAVEN_PASSWORD:?run setup.sh first}
       MCPHAVEN_RUNNER_URL: http://runner:8081
       MCPHAVEN_RUNNER_TOKEN: ${MCPHAVEN_RUNNER_TOKEN:?run setup.sh first}
+      MCPHAVEN_BROWSER_URL: http://browser:8082
+      MCPHAVEN_BROWSER_TOKEN: ${MCPHAVEN_BROWSER_TOKEN:?run setup.sh again}
     # Only this machine: a reverse proxy adds HTTPS.
     ports: ["127.0.0.1:${MCPHAVEN_PORT:-3220}:8080"]
     volumes: ["data:/data"]
@@ -30,12 +32,29 @@ services:
     environment:
       MCPHAVEN_RUNNER_TOKEN: ${MCPHAVEN_RUNNER_TOKEN:?run setup.sh first}
       MCPHAVEN_IDLE_SECONDS: ${MCPHAVEN_IDLE_SECONDS:-1800}
-    # Downloaded packages stay, so that servers start quickly after an update.
-    volumes: ["programs:/home/node"]
+    # Downloaded packages and logins of local servers.
+    volumes: ["programs:/programs"]
     init: true
+    # What it takes to give every program a user of its own, and nothing else.
     cap_drop: [ALL]
+    cap_add: [CHOWN, KILL, SETGID, SETUID]
     security_opt: ["no-new-privileges:true"]
     mem_limit: ${MCPHAVEN_RUNNER_MEMORY:-1g}
+    pids_limit: 512
+    logging: *logging
+
+  # Shows login pages of local servers. Chromium runs only while someone looks at it.
+  browser:
+    image: ghcr.io/bronils/mcphaven-browser:${MCPHAVEN_VERSION:-latest}
+    restart: unless-stopped
+    environment:
+      MCPHAVEN_BROWSER_TOKEN: ${MCPHAVEN_BROWSER_TOKEN:?run setup.sh again}
+    init: true
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 1g
     pids_limit: 512
     logging: *logging
 
