@@ -5,6 +5,7 @@
   import { addressWithKey, claudeCommand, opens } from '../lib/snippets';
   import { ago, duration, number, text } from '../lib/text';
   import Browser from './Browser.svelte';
+  import Changes from './Changes.svelte';
   import Confirm from './Confirm.svelte';
   import Copyable from './Copyable.svelte';
   import Failures from './Failures.svelte';
@@ -55,10 +56,19 @@
       goTo(serverPath(renamed.name));
       return;
     }
-    form = ServerForm.fromServer(server);
+    renew();
     saved = true;
   }
+
+  /** The gateway has changed the settings itself. */
+  function renew() {
+    form = ServerForm.fromServer(server);
+  }
 </script>
+
+{#if server.changes}
+  <Changes {name} changes={server.changes} guard={server.guard} />
+{/if}
 
 <header>
   <h1>{name}</h1>
@@ -113,17 +123,30 @@
   />
 {/if}
 
+{#if server.update}
+  <section class="update">
+    {#if server.update.current}
+      <p>{text.updateReady(server.update.current, server.update.version)} <span class="soft">{text.published(ago(server.update.published))}</span></p>
+      <button class="button" disabled={!!busy} onclick={() => run('update', () => api.update(name)).then(renew)}>{text.updateNow(server.update.version)}</button>
+    {:else}
+      <p>{text.notPinned}</p>
+      <button class="button" disabled={!!busy} onclick={() => run('update', () => api.update(name)).then(renew)}>{text.pin(server.update.version)}</button>
+    {/if}
+  </section>
+{/if}
+
 {#if status !== 'off' && key}
   <section>
     <h2>{text.use}</h2>
+    <p class="soft">{text.useHint} <a href="#/">{text.overview}</a></p>
     <Copyable label={text.forClaude} value={claudeCommand(server, endpoint, key)} secret={key.secret} />
     <p class="soft">{text.addressOnly}</p>
     <Copyable label={text.address} value={addressWithKey(endpoint, key, name)} secret={key.secret} />
   </section>
 {/if}
 
-{#if server.probe?.outcome === 'ready' && server.enabled}
-  <Tools {name} tools={server.probe.tools} hidden={server.hidden_tools} />
+{#if server.tools.length && server.enabled}
+  <Tools {name} tools={server.tools} hidden={server.hidden_tools} guard={server.guard} />
 {/if}
 
 <section>
@@ -133,10 +156,14 @@
     <div><dt>{text.failures}</dt><dd>{number(server.stats.failures)}</dd></div>
     <div><dt>{text.median}</dt><dd>{server.stats.median_ms === null ? '–' : duration(server.stats.median_ms)}</dd></div>
     <div><dt>{text.lastUsed}</dt><dd>{server.stats.last_used === null ? text.never : ago(server.stats.last_used)}</dd></div>
+    {#if isLocal && server.processes !== null}
+      <div><dt>{text.processes}</dt><dd>{number(server.processes)}</dd></div>
+    {/if}
   </dl>
   {#if server.failures.length}
     <Failures failures={server.failures} />
   {/if}
+  <a href="#/activity">{text.allActivity}</a>
 </section>
 
 {#if isLocal}
@@ -168,6 +195,18 @@
 
   section {
     margin-top: 0.75rem;
+  }
+
+  .update {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    padding-block: 0.875rem;
+    border-block: 1px solid var(--line);
+  }
+
+  a {
+    justify-self: start;
+    color: inherit;
   }
 
   h1 {

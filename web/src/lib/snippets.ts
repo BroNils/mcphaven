@@ -9,6 +9,10 @@ export const opens = (key: Key, server: Server) => key.servers === null || key.s
 export const claudeCommand = (server: Server, endpoint: string, key: Key) =>
   `claude mcp add --scope user --transport http ${server.name} ${quoted(endpoint + server.name)} --header ${quoted(`Authorization: Bearer ${key.secret}`)}`;
 
+/** For all servers at once, also those that are added later. */
+export const claudeCommandForAll = (endpoint: string, key: Key) =>
+  `claude mcp add --scope user --transport http haven ${quoted(endpoint.replace(/\/$/, ''))} --header ${quoted(`Authorization: Bearer ${key.secret}`)}`;
+
 export function configuration(servers: Server[], endpoint: string, key: Key): string {
   const headers = { Authorization: `Bearer ${key.secret}` };
   const entries = servers.map((server) => [server.name, { type: 'http', url: endpoint + server.name, headers }]);

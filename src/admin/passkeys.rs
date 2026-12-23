@@ -100,7 +100,7 @@ pub struct Answer<T> {
 
 #[derive(Deserialize)]
 pub struct Confirmed {
-    password: String,
+    pub password: String,
 }
 
 /// A browser that was left open must not be enough to let someone in for good, so the password is asked once more.

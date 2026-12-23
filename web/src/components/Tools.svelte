@@ -3,7 +3,7 @@
   import { haven } from '../lib/haven.svelte';
   import { number, text } from '../lib/text';
 
-  const { name, tools, hidden }: { name: string; tools: Tool[]; hidden: string[] } = $props();
+  const { name, tools, hidden, guard }: { name: string; tools: Tool[]; hidden: string[]; guard: boolean } = $props();
   let search = $state('');
   let busy = $state(false);
   /** What the person has ticked and not saved yet. Until then the gateway's list counts. */
@@ -58,6 +58,10 @@
         <li class="soft">{text.noToolFound}</li>
       {/each}
     </ul>
+    <label class="guard">
+      <input type="checkbox" checked={guard} onchange={(event) => haven.act(() => api.edit(name, { guard: event.currentTarget.checked }))} />
+      <span>{text.guard} <small class="soft">{text.guardHint}</small></span>
+    </label>
     {#if choice}
       <div class="actions">
         <button class="button primary" disabled={busy} onclick={save}>{text.save}</button>
@@ -104,6 +108,11 @@
 
   label input {
     margin-top: 0.1875rem;
+  }
+
+  .guard small {
+    display: block;
+    font-size: 0.875rem;
   }
 
   .off code {

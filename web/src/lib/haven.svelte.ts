@@ -12,7 +12,7 @@ export function statusOf(server: Server): Status {
 /** The page is in the address, so the back button and links to a server work. */
 function pageFromAddress() {
   const [page = '', name = ''] = location.hash.replace(/^#\/?/, '').split('/');
-  if (page === 'add' || page === 'settings') return { page, name: '' } as const;
+  if (page === 'add' || page === 'settings' || page === 'activity') return { page, name: '' } as const;
   if (page === 'server' && name) return { page: 'server' as const, name: decodeURIComponent(name) };
   return { page: 'overview' as const, name: '' };
 }

@@ -10,6 +10,10 @@ export class ServerForm {
   secrets = $state<Secret[]>([]);
   clientId = $state('');
   clientSecret = $state('');
+  scope = $state('');
+  /** One `name=value` per line. */
+  parameters = $state('');
+  shared = $state(false);
 
   constructor(
     source: Draft | Server,
@@ -38,7 +42,10 @@ export class ServerForm {
     if (transport.kind === 'http') {
       this.url = transport.url;
       this.clientId = transport.client_id ?? '';
+      this.scope = transport.login?.scope ?? '';
+      this.parameters = Object.entries(transport.login?.parameters ?? {}).map((pair) => pair.join('=')).join('\n');
     } else {
+      this.shared = transport.shared ?? false;
       this.command = [transport.command, ...transport.args].map(quoteWord).join(' ');
     }
   }
@@ -52,17 +59,20 @@ export class ServerForm {
     const secrets = secretsToEdit(this.secrets) as Record<string, string>;
     if (this.kind === 'http') return { name: this.name, kind: 'http', url: this.url.trim(), headers: secrets };
     const [command = '', ...args] = this.#words;
-    return { name: this.name, kind: 'local', command, args, env: secrets };
+    return { name: this.name, kind: 'local', command, args, env: secrets, shared: this.shared };
   }
 
   toEdit(): Transport<SecretEdits> & { client_secret?: string } {
     const secrets = secretsToEdit(this.secrets);
     if (this.kind === 'http') {
       const client = { client_id: this.clientId.trim() || null, client_secret: this.clientSecret.trim() || undefined };
-      return { kind: 'http', url: this.url.trim(), headers: secrets, ...client };
+      const pairs = this.parameters.split('\n').filter((line) => line.includes('='));
+      const parameters = Object.fromEntries(pairs.map((line) => [line.slice(0, line.indexOf('=')).trim(), line.slice(line.indexOf('=') + 1).trim()]));
+      const login = { scope: this.scope.trim() || null, parameters };
+      return { kind: 'http', url: this.url.trim(), headers: secrets, ...client, login };
     }
     const [command = '', ...args] = this.#words;
-    return { kind: 'local', command, args, env: secrets };
+    return { kind: 'local', command, args, env: secrets, shared: this.shared };
   }
 }
 

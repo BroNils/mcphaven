@@ -25,18 +25,20 @@
   <a class="button" href="/api/backup" download>{text.downloadBackup}</a>
   <details>
     <summary>{text.restoreBackup}</summary>
-    <label class="field">
-      <span>{text.backupFile}</span>
-      <input type="file" accept=".bin" bind:files onchange={() => (restored = false)} />
-    </label>
-    <label class="field">
-      <span>{text.backupSecret}</span>
-      <input class="code" type="password" autocomplete="off" bind:value={secret} />
-      <small>{text.backupSecretHint}</small>
-    </label>
-    {#if file}
-      <Confirm label={text.restoreBackup} explanation={text.restoreText} confirm={text.restoreConfirm} action={restore} />
-    {/if}
+    <div>
+      <label class="field">
+        <span>{text.backupFile}</span>
+        <input type="file" accept=".bin" bind:files onchange={() => (restored = false)} />
+      </label>
+      <label class="field">
+        <span>{text.backupSecret}</span>
+        <input class="code" type="password" autocomplete="off" bind:value={secret} />
+        <small>{text.backupSecretHint}</small>
+      </label>
+      {#if file}
+        <Confirm label={text.restoreBackup} explanation={text.restoreText} confirm={text.restoreConfirm} action={restore} />
+      {/if}
+    </div>
   </details>
   <p role="status">{restored ? text.restored : ''}</p>
 </section>
@@ -60,7 +62,7 @@
     cursor: pointer;
   }
 
-  details[open] {
+  details > div {
     display: grid;
     gap: 1rem;
   }

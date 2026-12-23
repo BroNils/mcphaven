@@ -1,4 +1,5 @@
 <script lang="ts">
+  import Activity from './components/Activity.svelte';
   import AddServer from './components/AddServer.svelte';
   import Notice from './components/Notice.svelte';
   import Overview from './components/Overview.svelte';
@@ -33,6 +34,8 @@
       {/if}
       {#if haven.route.page === 'add'}
         <AddServer />
+      {:else if haven.route.page === 'activity'}
+        <Activity state={haven.state} />
       {:else if haven.route.page === 'settings'}
         <Settings state={haven.state} />
       {:else if server}

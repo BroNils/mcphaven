@@ -38,8 +38,10 @@
       <svg viewBox="0 0 16 16" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.750" stroke-linecap="round" aria-hidden="true"><path d="M8 3v10M3 8h10" /></svg>
       {text.addServer}
     </a>
+    <a class="plain" href="#/activity" aria-current={current('activity')}>{text.activityTitle}</a>
     <a class="plain" href="#/settings" aria-current={current('settings')}>{text.settings}</a>
   </nav>
+  <p class="version">mcphaven {state.version}</p>
 </header>
 
 <style>
@@ -47,6 +49,7 @@
     position: sticky;
     top: 0;
     display: grid;
+    grid-template-rows: auto auto 1fr;
     align-content: start;
     gap: 1.25rem;
     height: 100dvh;
@@ -152,6 +155,13 @@
     font-weight: 400;
   }
 
+  .version {
+    align-self: end;
+    padding: 0 0.75rem;
+    color: var(--quay-soft);
+    font-size: 0.8125rem;
+  }
+
   ul:empty {
     display: none;
   }
@@ -168,7 +178,7 @@
     }
 
     /* On a phone the list and a server are two pages. */
-    :global(.inside) nav {
+    :global(.inside) :is(nav, .version) {
       display: none;
     }
 

@@ -1,8 +1,8 @@
 <script lang="ts">
-  import type { Failure } from '../lib/api';
-  import { ago, duration, text } from '../lib/text';
+  import type { Entry } from '../lib/api';
+  import { ago, duration, text, whyFailed } from '../lib/text';
 
-  const { failures }: { failures: Failure[] } = $props();
+  const { failures }: { failures: Entry[] } = $props();
 </script>
 
 <details>
@@ -10,8 +10,8 @@
   <ul>
     {#each failures as failure, index (index)}
       <li>
-        <span>{failure.reason}</span>
-        <span class="soft">{ago(failure.at)}, {text.failedFor(failure.key, duration(failure.after_ms))}</span>
+        <span><code>{failure.what}</code> {whyFailed(failure.reason)}</span>
+        <span class="soft">{text.outcome.failed(duration(failure.after_ms))} · {text.withKey(failure.key)} · {ago(failure.at)}</span>
       </li>
     {/each}
   </ul>

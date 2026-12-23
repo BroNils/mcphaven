@@ -1,21 +1,26 @@
 <script lang="ts">
   import { api } from '../lib/api';
   import { haven } from '../lib/haven.svelte';
+  import { canUsePasskeys, signInWithPasskey, wasCancelled } from '../lib/passkeys';
   import { text } from '../lib/text';
 
   let password = $state('');
   let problem = $state('');
   let busy = $state(false);
+  let ways = $state.raw({ password: true, passkey: false });
 
-  async function signIn(event: SubmitEvent) {
-    event.preventDefault();
+  $effect(() => {
+    void api.ways().then((found) => (ways = found)).catch(() => {});
+  });
+
+  async function enter(prove: () => Promise<void>) {
     busy = true;
     problem = '';
     try {
-      await api.signIn(password);
+      await prove();
       await haven.refresh();
     } catch (error) {
-      problem = error instanceof Error ? error.message : String(error);
+      if (!wasCancelled(error)) problem = error instanceof Error ? error.message : String(error);
     } finally {
       busy = false;
     }
@@ -23,18 +28,30 @@
 </script>
 
 <main>
-  <form onsubmit={signIn}>
+  <form
+    onsubmit={(event) => {
+      event.preventDefault();
+      void enter(() => api.signIn(password));
+    }}
+  >
     <div>
       <h1>mcphaven</h1>
       <p>{text.tagline}</p>
     </div>
-    <label class="field">
-      <span>{text.password}</span>
-      <!-- svelte-ignore a11y_autofocus: the only thing to do on this page -->
-      <input type="password" autocomplete="current-password" required autofocus bind:value={password} aria-invalid={!!problem} aria-describedby="problem" />
-    </label>
+    {#if ways.passkey && canUsePasskeys()}
+      <button type="button" class="button primary" disabled={busy} onclick={() => enter(signInWithPasskey)}>{text.usePasskey}</button>
+    {/if}
+    {#if ways.password}
+      <label class="field">
+        <span>{text.password}</span>
+        <!-- svelte-ignore a11y_autofocus: the only thing to do on this page -->
+        <input type="password" autocomplete="current-password" required autofocus bind:value={password} aria-invalid={!!problem} aria-describedby="problem" />
+      </label>
+    {/if}
     <p id="problem" role="alert">{problem}</p>
-    <button class="button primary" disabled={busy}>{text.signIn}</button>
+    {#if ways.password}
+      <button class={['button', !ways.passkey && 'primary']} disabled={busy}>{text.signIn}</button>
+    {/if}
   </form>
 </main>
 

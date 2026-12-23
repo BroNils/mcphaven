@@ -1,6 +1,11 @@
 export type Transport<Secrets = string[]> =
-  | { kind: 'http'; url: string; headers: Secrets; client_id?: string | null }
-  | { kind: 'local'; command: string; args: string[]; env: Secrets };
+  | { kind: 'http'; url: string; headers: Secrets; client_id?: string | null; login?: LoginOptions }
+  | { kind: 'local'; command: string; args: string[]; env: Secrets; shared?: boolean };
+
+export interface LoginOptions {
+  scope?: string | null;
+  parameters?: Record<string, string>;
+}
 
 export interface Tool {
   name: string;
@@ -9,7 +14,7 @@ export interface Tool {
 }
 
 export type Probe = { checked_at: number } & (
-  | { outcome: 'ready'; title: string | null; version: string | null; tools: Tool[] }
+  | { outcome: 'ready'; title: string | null; version: string | null }
   | { outcome: 'failed'; reason: string }
 );
 
@@ -21,20 +26,48 @@ export interface Server {
   logged_in: boolean;
   /** `null` until the gateway has looked at the server. */
   probe: Probe | null;
+  /** All tools the server shows, also those that clients do not get to see. */
+  tools: Tool[];
+  /** New and changed tools stay hidden until the person agrees. */
+  guard: boolean;
+  /** Since the person last looked. */
+  changes: Changes | null;
+  /** For local servers, whose package has a version. `current` is missing if the newest one is taken at every start. */
+  update: { current: string | null; version: string; published: number } | null;
+  processes: number | null;
   /** Tools that clients do not get to see. */
   hidden_tools: string[];
   /** The page on which a local server wants the person to log in. */
   login_page: string | null;
-  failures: Failure[];
+  failures: Entry[];
   stats: { requests: number; failures: number; last_used: number | null; median_ms: number | null };
 }
 
-export interface Failure {
+/** A tool as the server describes it. */
+export interface Definition {
+  name: string;
+  description?: string;
+  [field: string]: unknown;
+}
+
+export interface Changes {
+  at: number;
+  added: string[];
+  removed: string[];
+  changed: { name: string; before: Definition; after: Definition }[];
+}
+
+/** Something a client did. */
+export interface Entry {
   at: number;
   /** Name of the client's key. */
   key: string;
-  reason: string;
+  server: string;
+  /** The tool, or whatever else it was. */
+  what: string;
   after_ms: number;
+  outcome: 'done' | 'failed' | 'left';
+  reason?: string;
 }
 
 export interface Key {
@@ -46,6 +79,10 @@ export interface Key {
 }
 
 export interface HavenState {
+  version: string;
+  passkeys: string[];
+  passkeys_possible: boolean;
+  only_passkeys: boolean;
   /** Address of every server, up to its name. */
   endpoint: string;
   keys: Key[];
@@ -98,6 +135,7 @@ export interface Edit {
   name?: string;
   enabled?: boolean;
   hidden_tools?: string[];
+  guard?: boolean;
   transport?: Transport<SecretEdits> & { client_secret?: string };
 }
 
@@ -137,6 +175,23 @@ const server = (name: string) => `servers/${encodeURIComponent(name)}`;
 
 export const api = {
   signIn: (password: string) => call('POST', 'session', { password }),
+  /** What the gateway accepts from someone who is not signed in. */
+  ways: () => call<{ password: boolean; passkey: boolean }>('GET', 'session'),
+  askForPasskey: () => call<{ id: string; publicKey: PublicKeyCredentialRequestOptionsJSON }>('POST', 'session/passkey/new'),
+  signInWithPasskey: (answer: { id: string; credential: unknown }) => call('POST', 'session/passkey', answer),
+  newPasskey: (password: string) => call<{ id: string; publicKey: PublicKeyCredentialCreationOptionsJSON }>('POST', 'passkeys/new', { password }),
+  addPasskey: (answer: { id: string; name: string; credential: unknown }) => call('POST', 'passkeys', answer),
+  removePasskey: (name: string) => call('DELETE', `passkeys/${encodeURIComponent(name)}`),
+  onlyPasskeys: (only: boolean) => call('PUT', 'passkeys/only', { only }),
+  signOutOthers: () => call('DELETE', 'sessions'),
+  export: (password: string) => call<unknown>('POST', 'export', { password }),
+  activity: ({ server, key, failed }: { server: string; key: string; failed: boolean }) => {
+    const wanted = new URLSearchParams({ failed: String(failed) });
+    if (server) wanted.set('server', server);
+    if (key) wanted.set('key', key);
+    return call<Entry[]>('GET', `activity?${wanted}`);
+  },
+  forgetActivity: () => call('DELETE', 'activity'),
   signOut: () => call('DELETE', 'session'),
   state: () => call<HavenState>('GET', 'state'),
   addKey: (wanted: Pick<Key, 'name' | 'servers'>) => call('POST', 'keys', wanted),
@@ -156,6 +211,8 @@ export const api = {
   logOut: (name: string) => call('DELETE', `${server(name)}/login`),
   log: (name: string) => call<string[]>('GET', `${server(name)}/log`),
   restart: (name: string) => call('POST', `${server(name)}/restart`),
+  acceptTools: (name: string) => call('POST', `${server(name)}/tools`),
+  update: (name: string) => call('POST', `${server(name)}/update`),
   local: (name: string, request: LocalRequest) => call<LocalAnswer>('POST', `${server(name)}/local`, request),
   loginDone: (name: string) => call('DELETE', `${server(name)}/local`),
   openBrowser: (page: { url: string; width: number; height: number }) => call('POST', 'browser', page),
