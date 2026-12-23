@@ -9,7 +9,7 @@ RUN pnpm install --frozen-lockfile
 COPY web .
 RUN pnpm build
 
-FROM rust:1.98-alpine AS build
+FROM rust:1.99-alpine AS build
 RUN apk add --no-cache build-base cmake
 WORKDIR /src
 # Dependencies change rarely, so they get a layer of their own.
