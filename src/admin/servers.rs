@@ -36,6 +36,8 @@ use crate::{
 
 /// Seconds until a server that did not work is checked again.
 const SECOND_LOOK: u64 = 5 * 60;
+/// Time between two looks at the state of things.
+const TURN: Duration = Duration::from_secs(15);
 /// How many local servers are looked at together.
 const LOCAL_AT_ONCE: usize = 3;
 const DAY: u64 = 24 * 60 * 60;
@@ -526,12 +528,15 @@ pub async fn check_all(haven: Arc<Haven>) {
 /// nothing. Also looks at the servers from time to time, and sooner at those that did not work: the network or the runner
 /// may just have been late.
 pub async fn look_after(haven: Arc<Haven>) {
-    let mut turns = time::interval(Duration::from_secs(15));
     let mut second_look: Option<JoinHandle<()>> = None;
     let mut looked_for_updates = 0;
+    let mut pause = Duration::ZERO;
     loop {
-        turns.tick().await;
+        time::sleep(pause).await;
         let runner_is_back = sync_runner(&haven).await;
+        // After a restart of the machine, the runner is often there a moment later than the gateway.
+        let is_waiting = haven.runner.is_some() && !haven.runner_online();
+        pause = if is_waiting { Duration::from_secs(1) } else { TURN };
         activity::save(&haven).await;
         gateway::forget_quiet(&haven);
         if looked_for_updates + DAY < util::now() {
