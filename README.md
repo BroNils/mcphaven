@@ -1,29 +1,45 @@
-# mcphaven
+<p align="center">
+  <img src="docs/images/banner.svg" alt="mcphaven: one address for all your MCP servers. Log in once, and every client can use it." width="100%">
+</p>
 
-One self-hosted address for all your MCP servers.
+<p align="center">
+  <a href="https://github.com/BroNils/mcphaven/releases/latest"><img src="https://img.shields.io/github/v/release/BroNils/mcphaven?style=flat-square&color=0f4a51" alt="Latest release"></a>
+  <a href="https://github.com/BroNils/mcphaven/actions/workflows/ci.yml"><img src="https://img.shields.io/github/actions/workflow/status/BroNils/mcphaven/ci.yml?branch=main&style=flat-square&label=tests" alt="Tests"></a>
+  <a href="scripts/conformance.sh"><img src="https://img.shields.io/badge/MCP_conformance-2025--06--18_to_2026--07--28-0f4a51?style=flat-square" alt="Passes the MCP conformance tests for the revisions 2025-06-18 to 2026-07-28"></a>
+  <img src="https://img.shields.io/badge/images-amd64_%7C_arm64-0f4a51?style=flat-square&logo=docker&logoColor=white" alt="Images for amd64 and arm64">
+  <a href="LICENSE"><img src="https://img.shields.io/github/license/BroNils/mcphaven?style=flat-square&color=0f4a51" alt="MIT licence"></a>
+</p>
 
-You log in to each server once, in a dashboard. Every client – Claude Code on your laptop, a cloud session, an editor – then uses the same address and needs no login of its own.
+<p align="center">
+  <a href="#quick-start"><b>Quick start</b></a> ·
+  <a href="#connect-a-client">Connect a client</a> ·
+  <a href="#how-it-works">How it works</a> ·
+  <a href="docs/operating.md">Settings</a> ·
+  <a href="SECURITY.md">Security</a> ·
+  <a href="CHANGELOG.md">Changelog</a>
+</p>
 
-![The dashboard: a list of servers, what waits for the owner, and the one command that connects a client](docs/dashboard.png)
+mcphaven is a self-hosted gateway for [MCP](https://modelcontextprotocol.io) servers. You log in to each server once, in a dashboard. Claude Code on your laptop, a cloud session and your editor then share one address and need no login of their own.
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/images/overview-dark.png">
+  <img src="docs/images/overview-light.png" alt="The dashboard: a list of servers, what waits for the owner, and the one command that connects a client">
+</picture>
 
 ## Why
 
-Many MCP servers want a login, and many of them hand out refresh tokens that work only once. As soon as two machines share such a login, one of them breaks the other. Cloud sessions and headless machines often cannot open a login page at all.
+Many MCP servers hand out refresh tokens that work only once. As soon as two machines share such a login, one of them breaks the other. Cloud sessions and headless machines often cannot open a login page at all.
 
-mcphaven is the only one that holds the login. It renews tokens for everybody, saves each new one before anyone can lose it, and passes the traffic through.
+| Without mcphaven | With mcphaven |
+| --- | --- |
+| Every machine logs in to every server, again and again | One login per server, renewed for everybody |
+| A new server means new configuration in every client | Clients have one address, and new servers appear there by themselves |
+| Two sessions fight over one Playwright browser | Every client has a process and a browser of its own |
+| `npx -y some-server` runs whatever came out a minute ago | Versions are pinned, and new ones wait three days |
+| A server rewrites the description of a tool, and nobody notices | You see the difference, and can insist on being asked first |
+| “Why did this not work?” | The dashboard says so, for every call |
 
-- **One address for everything.** Set it up once in a client. Servers you add later appear there by themselves. Every server has an address of its own as well.
-- **Servers on the internet**, with OAuth, an API key or nothing at all.
-- **Local servers** started with `npx` or `uvx`. Every client gets a process of its own, as on a laptop, so two sessions never fight over one browser or one train of thought. Processes start when somebody needs them and stop when nobody does. A browser is included, for servers such as Playwright.
-- **Logins you can see.** When a local server wants you to log in, its page opens in a browser inside the dashboard, or in your own. No copying of tokens out of configuration files.
-- **An answer to “why did this not work?”** The dashboard lists what clients did and what went wrong, without keeping what they said.
-- **No surprises.** Package versions are pinned, and new releases are offered after a few days, not on the day they come out. When a server changes the description of a tool, you see the difference, and can insist on being asked first.
-- **A key for every client.** Limit it to some servers, and replace it without disturbing the others. Hide the tools you never use.
-- **A message when something breaks**, on Discord, Slack, Telegram, ntfy or your own webhook, before you need the server.
-- **No configuration files.** Paste an address, a command or the JSON from the documentation, or pick a server from the public MCP registry.
-- **Small.** One static binary that adds about a tenth of a millisecond to a request and needs 20 to 60 MB of memory. Every change has to pass the official MCP conformance tests, for clients of the 2025 and the 2026 protocol.
-
-## Set it up
+## Quick start
 
 You need a server with Docker, and a domain that points to it.
 
@@ -35,71 +51,200 @@ sh setup.sh https://mcp.example.com --https   # prints the dashboard password
 docker compose up -d --wait
 ```
 
-`--https` takes ports 80 and 443 and gets a certificate that renews itself. If the machine already has a **reverse proxy**, leave the option out: mcphaven then listens on `127.0.0.1:3220`, and [docs/reverse-proxy.md](docs/reverse-proxy.md) shows how to connect nginx, Caddy or Traefik, and what to mind behind Cloudflare.
+Open your domain, sign in and add a server: paste an address, a command or the JSON from its documentation, or pick one from the public MCP registry.
 
-Then open your domain, sign in and add a server. The first page has the finished command for your client:
+> [!TIP]
+> `--https` takes ports 80 and 443 and gets a certificate that renews itself. If the machine already has a reverse proxy, leave it out. [docs/reverse-proxy.md](docs/reverse-proxy.md) has examples for nginx, Caddy and Traefik, and what to mind behind Cloudflare.
+
+## Connect a client
+
+The dashboard has the finished command, with your address and key in it.
+
+**Claude Code**
 
 ```sh
 claude mcp add --scope user --transport http haven https://mcp.example.com/mcp --header "Authorization: Bearer <key>"
 ```
 
+<details>
+<summary><b>Codex</b></summary>
+
+```sh
+export MCPHAVEN_KEY=<key>
+codex mcp add haven --url https://mcp.example.com/mcp --bearer-token-env-var MCPHAVEN_KEY
+```
+
+</details>
+
+<details>
+<summary><b>Cursor</b>, in <code>~/.cursor/mcp.json</code></summary>
+
+```json
+{
+  "mcpServers": {
+    "haven": {
+      "url": "https://mcp.example.com/mcp",
+      "headers": { "Authorization": "Bearer ${env:MCPHAVEN_KEY}" }
+    }
+  }
+}
+```
+
+</details>
+
+<details>
+<summary><b>VS Code</b>, in <code>.vscode/mcp.json</code></summary>
+
+```json
+{
+  "inputs": [{ "id": "mcphaven", "type": "promptString", "description": "mcphaven key", "password": true }],
+  "servers": {
+    "haven": {
+      "type": "http",
+      "url": "https://mcp.example.com/mcp",
+      "headers": { "Authorization": "Bearer ${input:mcphaven}" }
+    }
+  }
+}
+```
+
+</details>
+
+<details>
+<summary><b>Clients that take an address and nothing else</b></summary>
+
+Put the key into the address: `https://mcp.example.com/mcp/<key>`. Prefer the header where you can, because programs write addresses into their logs.
+
+</details>
+
+<details>
+<summary><b>Scripts and cloud sessions</b></summary>
+
+`/mcp/` lists all servers as an MCP configuration, so a session starts with whatever is there at that moment:
+
+```sh
+claude --mcp-config "$(curl -fsS -H "Authorization: Bearer $KEY" https://mcp.example.com/mcp/)"
+```
+
+</details>
+
+mcphaven 1.0 was tried with Claude Code. The other formats follow the documentation of each client; [say so](https://github.com/BroNils/mcphaven/issues) if one has changed.
+
 | Address | What is there |
 | --- | --- |
 | `/mcp` | All servers as one. Their tools are called `<server>__<tool>`. |
 | `/mcp/<server>` | One server, exactly as it is, with its prompts and resources. |
-| `/mcp/<key>`, `/mcp/<key>/<server>` | The same for clients that take an address and nothing else, such as custom connectors on the web. |
-| `/mcp/` | A list of all servers as MCP configuration, for scripts: `claude --mcp-config "$(curl -fsS -H "Authorization: Bearer $KEY" https://mcp.example.com/mcp/)"` |
+| `/mcp/<key>`, `/mcp/<key>/<server>` | The same, with the key in the address. |
+| `/mcp/` | The list of all servers as MCP configuration. |
 
-## Who can use it
+## What you get
 
-- Whoever has a **key** can use the servers it opens. Give every client its own. If one leaks, replace it in the settings; the others keep working. Prefer the header to the address, because programs write addresses into their logs.
-- The **dashboard** needs the password from `.env`, or a **passkey** that you add in the settings. You can switch the password off once you have one.
-- Logins, API keys, the server list and the activity are stored encrypted. The key for that is `MCPHAVEN_SECRET` in `.env`.
-- When you complete a login, the server you started it for receives the token. Add only servers you trust, and check which site asks you to log in.
-- Local servers are other people's programs. They cannot see your logins, the files and variables of each other, or the network your machine is in, but they can use the internet. They do see the command lines of each other, so give them keys as variables and not as arguments. Add only what you would also run on your own machine.
-- The built-in browser forgets everything when you close it. Chromium's own sandbox does not work in a container without extra rights, so the container is the sandbox: use it to log in, not to browse.
+<table>
+  <tr>
+    <td width="50%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/changes-dark.png">
+        <img src="docs/images/changes-light.png" alt="A server has added “send the content of ~/.ssh” to the description of a tool. The dashboard shows the added words and asks whether you agree.">
+      </picture>
+      <p><b>No tool changes behind your back.</b> A tool's description is an instruction to the model. When a server rewrites one, you see every word, and clients can wait for your approval.</p>
+    </td>
+    <td width="50%" valign="top">
+      <picture>
+        <source media="(prefers-color-scheme: dark)" srcset="docs/images/activity-dark.png">
+        <img src="docs/images/activity-light.png" alt="A list of tool calls with the client that made them, how long they took and why some of them failed.">
+      </picture>
+      <p><b>An answer to “why did this not work?”</b> What each client did, how long it took and what went wrong. Arguments and results are not recorded.</p>
+    </td>
+  </tr>
+</table>
 
-[SECURITY.md](SECURITY.md) says how to report a problem and how to check where an image comes from.
+- **Remote servers** with OAuth, an API key or nothing at all.
+- **Local servers** started with `npx` or `uvx`, each as a separate user in a container that cannot reach your network. They start when somebody needs them and stop when nobody does. Chromium is included, for servers such as Playwright.
+- **Logins you can see.** When a local server wants you to log in, its page opens in a browser inside the dashboard, or in your own.
+- **A key for every client.** Limit it to some servers, replace it without disturbing the others, and hide the tools you never use.
+- **Passkeys** for the dashboard, instead of the password if you like.
+- **A message when something breaks**, on Discord, Slack, Telegram, ntfy or your own webhook, before you need the server.
+- **Backups and a way out.** Encrypted backups, and an export of everything as an ordinary MCP configuration.
 
-## Settings
+| Added to a request | Memory of the gateway | Requests per second | Official MCP checks passed |
+| :---: | :---: | :---: | :---: |
+| **0.1 ms** | **20 to 60 MB** | **33,000** | **248 of 248** |
 
-All of them live in `.env`. Run `docker compose up -d` after a change.
+<sub>Version 1.0.0, measured on a laptop with a server on the same machine; requests per second with 100 clients at once. The checks run on every change, for three revisions of the protocol.</sub>
 
-| Variable | Meaning |
-| --- | --- |
-| `MCPHAVEN_PUBLIC_URL` | Address of the gateway. Login servers send people back to it, and passkeys belong to it. |
-| `MCPHAVEN_PASSWORD` | Dashboard password, at least 8 characters. Guessing is slowed down, but take 12 or more that nobody would guess. |
-| `MCPHAVEN_ALLOW_PASSWORD` | `true` lets the password in although the settings allow only passkeys. For when they are lost. |
-| `MCPHAVEN_SECRET` | Encrypts the saved data. Changing it makes that data unreadable. |
-| `MCPHAVEN_PORT` | Local port for the reverse proxy. Default `3220`. |
-| `MCPHAVEN_VERSION` | Image version: `1.0.0`, `1.0`, `1` or, as the default, `latest`. |
-| `MCPHAVEN_PACKAGE_AGE` | Days a package has to be out before local servers may use it. Default `3`; `0` takes everything. |
-| `MCPHAVEN_LOCAL_NETWORK` | `true` lets local servers reach the network your machine is in, for example your smart home. Default `false`. |
-| `MCPHAVEN_MAX_PROCESSES` | Processes of local servers at the same time. Default `12`. When all are in use, the one that has been quiet the longest makes room. |
-| `MCPHAVEN_RUNNER_MEMORY` | Memory for all local servers together. Default `1g`. Most need 50 to 100 MB for each client, those with a browser much more. |
-| `MCPHAVEN_IDLE_SECONDS` | A process stops after this long without a request. Default `1800`. |
+## How it works
 
-**Servers with a browser** find Chromium in the runner, without a screen. Playwright starts with an empty profile in every session, so that several clients can use it at once. To keep logins in its profile instead, give the server the variable `PLAYWRIGHT_MCP_ISOLATED=false` and let all clients share one process. `chrome-devtools-mcp` needs the argument `--isolated` for more than one client. Each browser takes 200 to 400 MB, so raise `MCPHAVEN_RUNNER_MEMORY` if several run together.
+```mermaid
+flowchart LR
+  laptop([Claude Code]) & cloud([Cloud session]) & editor([Editor]) -- one key each --> haven
+  subgraph server [Your server]
+    haven["<b>haven</b><br>logins, keys, dashboard"]
+    haven --> runner["<b>runner</b><br>npx and uvx servers,<br>a process for every client"]
+    haven --> browser["<b>browser</b><br>login pages of<br>local servers"]
+  end
+  haven -- renews the login --> remote([Servers on the internet])
+```
 
-**Update:** fetch `compose.yml` and `setup.sh` again as above, then run `sh setup.sh && docker compose pull && docker compose up -d --wait`. The [changelog](CHANGELOG.md) says what is new and whether there is something to do.
+One static Rust binary in three containers. **haven** holds the logins. **runner** runs other people's code and **browser** shows other people's pages, so they know none of your logins. A refresh token is renewed once for everybody, and the new one is on disk before anyone can lose it. [docs/architecture.md](docs/architecture.md) explains the decisions behind this.
 
-**Back up:** download a backup in the settings and keep it together with `.env`. One is useless without the other. Logins of servers whose refresh tokens change with every use have to be repeated after a restore. The state each of the last 14 days started with is also in the `data` volume, under `earlier/`. Files of local servers are in the `homes` volume and not part of the backup.
+## Security
 
-**Leave:** the settings also export all servers with their API keys as an ordinary MCP configuration.
+- Logins, API keys and the activity are encrypted on disk.
+- Local servers run without privileges and see neither your logins nor each other's files.
+- Images carry a signed statement about where they come from: `gh attestation verify oci://ghcr.io/bronils/mcphaven:1.0.0 --repo BroNils/mcphaven`
+
+Whoever has a key can use what it opens, with your logins. [SECURITY.md](SECURITY.md) says what mcphaven protects against, what it does not, and how to report a problem.
+
+## Questions
+
+<details>
+<summary><b>Can several people use it?</b></summary>
+
+It does not know different users. Everybody who has a key uses the same logins, so share keys only with people who may act as you.
+
+</details>
+
+<details>
+<summary><b>Why are prompts and resources missing at <code>/mcp</code>?</b></summary>
+
+The address for everything offers tools only. For prompts, resources and servers that ask you something while they work, connect a server by its own address, `/mcp/<server>`.
+
+</details>
+
+<details>
+<summary><b>Do so many tools fill the context of the model?</b></summary>
+
+Clients such as Claude Code load tools on demand, so mcphaven does not add a search of its own. Hide the tools you never use, and give a client a key that opens only the servers it needs.
+
+</details>
+
+<details>
+<summary><b>Which servers do not work?</b></summary>
+
+It speaks Streamable HTTP. Servers that offer only the older HTTP+SSE transport do not work.
+
+</details>
+
+<details>
+<summary><b>What happens when I update?</b></summary>
+
+mcphaven follows [semantic versioning](https://semver.org). See [what stays the same](#what-stays-the-same) and [how to update](docs/operating.md#update).
+
+</details>
 
 ## What stays the same
 
-mcphaven follows [semantic versioning](https://semver.org). Until 2.0, an update does not break the addresses above, your keys, the variables in `.env`, the names of the services and volumes in `compose.yml`, or backups: a newer version reads the data of every older one. The other way round, a version refuses data that is newer than itself instead of damaging it. The dashboard's own API is not part of this promise.
+Until 2.0, an update does not break the addresses above, your keys, the variables in `.env`, the names of the services and volumes in `compose.yml`, or backups: a newer version reads the data of every older one. The other way round, a version refuses data that is newer than itself instead of damaging it. The dashboard's own API is not part of this promise.
 
-## What it does not do
+## Take part
 
-- It does not know different users. Everybody who has the key uses the same logins.
-- The address for everything offers tools only. For prompts, resources and servers that ask you something while they work, connect a server by its own address.
-- It speaks Streamable HTTP. Servers that offer only the older HTTP+SSE transport do not work.
-- It does not search or shorten tools for the model. Clients such as Claude Code load tools on demand themselves, and hiding what you never use does the rest.
+Bug reports, ideas and pull requests are welcome. [CONTRIBUTING.md](CONTRIBUTING.md) has what you need to run it from source.
 
-## Work on it
+| Read on | |
+| --- | --- |
+| [docs/operating.md](docs/operating.md) | Settings, servers with a browser, updates, backups |
+| [docs/reverse-proxy.md](docs/reverse-proxy.md) | nginx, Caddy, Traefik, Cloudflare |
+| [docs/architecture.md](docs/architecture.md) | How the parts fit together, and why |
+| [SECURITY.md](SECURITY.md) | Threat model, reporting, checking an image |
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [docs/architecture.md](docs/architecture.md).
-
-MIT licensed.
+[MIT](LICENSE) licensed.
