@@ -4,10 +4,12 @@
 //! run; the runner never learns about logins or other servers' addresses.
 
 mod client;
+mod fence;
 mod home;
 mod login;
 mod process;
 mod program;
+mod shortcut;
 
 pub use client::{Definition, LocalAnswer, LocalRequest, Programs, RunnerClient, Status};
 pub use login::open;
@@ -22,6 +24,7 @@ use std::{
     time::Duration,
 };
 
+use anyhow::Context;
 use arc_swap::ArcSwap;
 use axum::{
     Json, Router,
@@ -66,6 +69,10 @@ struct Runner {
 }
 
 pub async fn run(config: RunnerConfig) -> anyhow::Result<()> {
+    if config.local_network == Some(false) {
+        let advice = "cannot keep local servers out of the local network. MCPHAVEN_LOCAL_NETWORK=true lets them in";
+        fence::put_up().await.context(advice)?;
+    }
     let listener = TcpListener::bind(config.listen).await?;
     tracing::info!("runner listening on {}", config.listen);
     let (router, stop) = router(config)?;
@@ -144,7 +151,10 @@ async fn log(State(runner): State<Arc<Runner>>, Path(name): Path<String>) -> Res
 }
 
 async fn restart(State(runner): State<Arc<Runner>>, Path(name): Path<String>) -> Result<StatusCode, StatusCode> {
-    runner.program(&name)?.stop().await;
+    let program = runner.program(&name)?;
+    program.stop().await;
+    // Without a version in the command, this is how one gets the newest.
+    program.forget_shortcut();
     Ok(StatusCode::NO_CONTENT)
 }
 

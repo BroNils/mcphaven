@@ -65,7 +65,16 @@ impl Gateway {
     pub async fn with(folder: TempDir, idle: Duration, adjust: impl FnOnce(&mut ServeConfig)) -> Self {
         let programs_dir = folder.path().join("programs");
         let runner = listen(|listen| {
-            runner::router(RunnerConfig { listen, token: RUNNER_TOKEN.into(), idle, programs_dir, max_processes: 4 }).unwrap().0
+            runner::router(RunnerConfig {
+                listen,
+                token: RUNNER_TOKEN.into(),
+                idle,
+                programs_dir,
+                max_processes: 4,
+                local_network: None,
+            })
+            .unwrap()
+            .0
         })
         .await;
         let browser = match env::var_os("MCPHAVEN_CHROMIUM") {

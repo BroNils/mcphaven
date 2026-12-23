@@ -1,6 +1,6 @@
 mod support;
 
-use std::time::Duration;
+use std::{os::unix::fs::PermissionsExt, time::Duration};
 
 use axum::http::StatusCode;
 use futures_util::future;
@@ -412,4 +412,44 @@ async fn an_impatient_client_finds_its_process_when_it_comes_back() {
     Client::connect(&gateway).await.pid().await;
     assert!(started.elapsed() < Duration::from_secs(1), "it is the one that was started before");
     assert_eq!(gateway.server("local").await["processes"], 1);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn npx_is_asked_once_and_again_when_its_answer_is_outdated() {
+    let folder = tempfile::tempdir().unwrap();
+    let path = |name: &str| folder.path().join(name);
+    let install = |name: &str, script: &str| {
+        std::fs::write(path(name), format!("#!/bin/sh\n{script}\n")).unwrap();
+        std::fs::set_permissions(path(name), std::fs::Permissions::from_mode(0o755)).unwrap();
+    };
+    // Runs an install script with the same shell first, as npm does.
+    let npx = |server: &str| {
+        let script = r#"echo >> "$FOLDER/starts"; npm_lifecycle_event=install "$npm_config_script_shell" -c true
+            npm_lifecycle_event=npx ADDED='two words' "$npm_config_script_shell" -c '"$FOLDER/"#;
+        install("npx", &format!("{script}{server}\" \"$ADDED\"'"));
+    };
+    let starts = || std::fs::read_to_string(path("starts")).unwrap().lines().count();
+    let server = concat!("exec python3 '", env!("CARGO_MANIFEST_DIR"), "/tests/support/stdio_server.py'");
+    install("server", server);
+    npx("server");
+
+    let gateway = Gateway::start().await;
+    let command = json!({ "kind": "local", "command": path("npx"), "env": { "FOLDER": folder.path(), "ANSWER": "42" } });
+    gateway.add("local", command).await;
+    assert_eq!(gateway.checked("local").await["probe"]["outcome"], "ready");
+    let client = Client::connect(&gateway).await;
+    assert_eq!(starts(), 1, "the second start does without npx");
+    let environment = text(&client.call("env", json!({})).await.text().await.unwrap());
+    let environment: Value = serde_json::from_str(&environment).unwrap();
+    assert_eq!((&environment["ANSWER"], &environment["ADDED"]), (&json!("42"), &json!("two words")));
+    assert!(environment.get("npm_config_script_shell").is_none(), "what the server runs through npx is its own business");
+
+    std::fs::remove_file(path("server")).unwrap();
+    install("moved", server);
+    npx("moved");
+    Client::connect(&gateway).await.pid().await;
+    assert_eq!(starts(), 2);
+    assert_eq!(gateway.post("/api/servers/local/restart", json!({})).await.status(), StatusCode::NO_CONTENT);
+    Client::connect(&gateway).await;
+    assert_eq!(starts(), 3, "a restart is how one gets the newest version");
 }

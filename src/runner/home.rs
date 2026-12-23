@@ -11,8 +11,10 @@ use std::{
 use anyhow::{Context, bail, ensure};
 use tokio::process::Command;
 
+use super::shortcut;
+
 /// Users of programs are numbered from here on. The numbers need no names.
-const FIRST_USER: u32 = 20_000;
+pub const FIRST_USER: u32 = 20_000;
 /// Remembers the number for the next user. Numbers are not used twice, because something of a removed program could be
 /// left that belongs to the old user. The name cannot be that of a home.
 const NEXT_USER: &str = ".next-user";
@@ -43,7 +45,7 @@ impl Homes {
             }
             io::Result::Ok(())
         };
-        prepare().with_context(|| format!("cannot use {}", folder.display()))?;
+        prepare().and_then(|()| shortcut::prepare(&folder)).with_context(|| format!("cannot use {}", folder.display()))?;
         Ok(Self { folder, separate, numbering: Mutex::default() })
     }
 

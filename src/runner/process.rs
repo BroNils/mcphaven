@@ -19,7 +19,13 @@ use tokio::{
     time,
 };
 
-use super::{Definition, home::Home, login, program::Program};
+use super::{
+    Definition,
+    home::Home,
+    login,
+    program::Program,
+    shortcut::{self, Shortcut},
+};
 use crate::util;
 
 const PROTOCOL: &str = "2025-11-25";
@@ -32,6 +38,7 @@ pub struct Process {
     /// What it answered to `initialize`. Missing for programs that speak only the newer, handshake-free protocol, and for
     /// those that belong to one client, which has the answer itself.
     greeting: OnceLock<Value>,
+    pub takes_shortcut: bool,
     link: Arc<Link>,
     quit: watch::Sender<bool>,
     ended: watch::Receiver<bool>,
@@ -69,7 +76,9 @@ impl Process {
         let definition = &program.definition;
         // While this is held, no other process can end as the last one and take the new one with it.
         let mut alive = program.alive.lock().await;
-        let mut child = command(definition, home, open).spawn().map_err(|error| match error.kind() {
+        let shortcut = program.shortcut();
+        let takes_shortcut = shortcut.is_some();
+        let mut child = command(definition, shortcut.as_deref(), home, open).spawn().map_err(|error| match error.kind() {
             io::ErrorKind::NotFound => anyhow::anyhow!("the runner has no program named “{}”", definition.command),
             _ => anyhow::anyhow!("cannot start “{}”: {error}", definition.command),
         })?;
@@ -95,10 +104,10 @@ impl Process {
         let (quit, quit_requested) = watch::channel(false);
         let (has_ended, ended) = watch::channel(false);
         tokio::spawn(write(stdin, lines));
-        let reader = tokio::spawn(read(stdout, Arc::clone(&link)));
+        let reader = tokio::spawn(read(stdout, Arc::clone(&link), Arc::clone(program)));
         let owner = Owner { home: home.clone(), program: Arc::clone(program), running };
         tokio::spawn(supervise(child, reader, quit_requested, has_ended, Arc::clone(&link), owner));
-        Ok(Self { greeting: OnceLock::new(), link, quit, ended })
+        Ok(Self { greeting: OnceLock::new(), takes_shortcut, link, quit, ended })
     }
 
     /// Introduces the gateway to a program that several clients will use. Returns whether it said anything.
@@ -289,7 +298,23 @@ impl Drop for Call {
     }
 }
 
-fn command(definition: &Definition, home: &Home, open: &str) -> Command {
+fn command(definition: &Definition, shortcut: Option<&Shortcut>, home: &Home, open: &str) -> Command {
+    let mut command = shortcut.map_or_else(|| full_command(definition, home, open), Shortcut::command);
+    command
+        .current_dir(&home.path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        // npx and uvx start the real server as a child. A group of their own lets us end all of them.
+        .process_group(0)
+        .kill_on_drop(true);
+    if let Some(user) = home.user {
+        command.uid(user).gid(user);
+    }
+    command
+}
+
+fn full_command(definition: &Definition, home: &Home, open: &str) -> Command {
     let mut command = Command::new(&definition.command);
     // Not the runner's token. In the container, a user of its own keeps the program from looking it up elsewhere.
     let passed_on = env::vars_os().filter(|(name, _)| {
@@ -304,18 +329,11 @@ fn command(definition: &Definition, home: &Home, open: &str) -> Command {
         .env("TMPDIR", home.path.join("tmp"))
         .env(login::VARIABLE, open)
         // For programs that bring an `xdg-open` of their own, which looks here.
-        .env("BROWSER", "xdg-open")
-        .current_dir(&home.path)
-        .envs(&definition.env)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        // npx and uvx start the real server as a child. A group of their own lets us end all of them.
-        .process_group(0)
-        .kill_on_drop(true);
-    if let Some(user) = home.user {
-        command.uid(user).gid(user);
+        .env("BROWSER", "xdg-open");
+    if let Some(folder) = home.path.parent() {
+        shortcut::ask(&mut command, definition, folder);
     }
+    command.envs(&definition.env);
     command
 }
 
@@ -327,10 +345,16 @@ async fn write(mut stdin: ChildStdin, mut lines: mpsc::UnboundedReceiver<String>
     }
 }
 
-async fn read(stdout: ChildStdout, link: Arc<Link>) {
+async fn read(stdout: ChildStdout, link: Arc<Link>, program: Arc<Program>) {
+    let mut shortcut = None;
     each_line(stdout, |line| {
+        shortcut = shortcut::read(line).or(shortcut.take());
         // Some programs print banners to stdout before they start speaking MCP.
         if let Ok(message @ Value::Object(_)) = serde_json::from_slice(line) {
+            // Only now is it known that the shortcut leads somewhere.
+            if let Some(shortcut) = shortcut.take() {
+                program.remember(shortcut);
+            }
             link.deliver(message);
         }
     })

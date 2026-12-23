@@ -16,7 +16,7 @@ use tokio::{
 };
 use url::Url;
 
-use super::{Definition, Runner, login, process::Process};
+use super::{Definition, Runner, login, process::Process, shortcut::Shortcut};
 use crate::util;
 
 const LINES_KEPT: usize = 200;
@@ -36,6 +36,8 @@ pub struct Program {
     shared: AsyncMutex<Option<Arc<Process>>>,
     /// Set once the program has refused the handshake: then it has no sessions, and one process serves everyone.
     handshake_free: AtomicBool,
+    /// What the command comes down to, once that is known.
+    shortcut: Mutex<Option<Arc<Shortcut>>>,
     /// Read while a process starts, written to wait for all starts.
     starts: RwLock<()>,
     /// Ends the starts that are under way.
@@ -71,6 +73,7 @@ impl Program {
             unclaimed: Mutex::default(),
             shared: AsyncMutex::default(),
             handshake_free: AtomicBool::new(false),
+            shortcut: Mutex::default(),
             starts: RwLock::default(),
             interrupt: Notify::new(),
             retired: AtomicBool::new(false),
@@ -128,23 +131,25 @@ impl Program {
         let interrupted = self.interrupt.notified();
         let _start = self.starts.read().await;
         tokio::pin!(interrupted);
-        let process = tokio::select! {
-            process = self.start(runner, false) => process?,
-            () = &mut interrupted => bail!("stopped while starting"),
-        };
-        let mut call = Process::call(&process, hello, false);
-        let answer = tokio::select! {
-            answer = time::timeout(PATIENCE, call.answer()) => answer,
-            () = interrupted => {
-                process.stop().await;
-                bail!("stopped while starting");
+        let (process, answer) = loop {
+            let process = tokio::select! {
+                process = self.start(runner, false) => process?,
+                () = &mut interrupted => bail!("stopped while starting"),
+            };
+            let mut call = Process::call(&process, hello.clone(), false);
+            let answer = tokio::select! {
+                answer = time::timeout(PATIENCE, call.answer()) => answer,
+                () = &mut interrupted => {
+                    process.stop().await;
+                    bail!("stopped while starting");
+                }
+            };
+            if let Ok(Some(answer)) = answer {
+                break (process, answer);
             }
-        };
-        let answer = match answer {
-            Ok(Some(answer)) => answer,
-            problem => {
-                process.stop().await;
-                return Err(self.silence(problem.is_err()));
+            process.stop().await;
+            if !self.leaves_shortcut(&process) {
+                return Err(self.silence(answer.is_err()));
             }
         };
         if !answer["result"].is_object() {
@@ -169,22 +174,26 @@ impl Program {
             }
             tokio::pin!(interrupted);
             let start = async {
-                let process = tokio::select! {
-                    process = program.start(&runner, true) => process?,
-                    () = &mut interrupted => bail!("stopped while starting"),
-                };
-                let greeting = tokio::select! {
-                    greeting = time::timeout(PATIENCE, process.greet()) => greeting,
-                    () = interrupted => {
-                        process.stop().await;
-                        bail!("stopped while starting");
+                loop {
+                    let process = tokio::select! {
+                        process = program.start(&runner, true) => process?,
+                        () = &mut interrupted => bail!("stopped while starting"),
+                    };
+                    let greeting = tokio::select! {
+                        greeting = time::timeout(PATIENCE, process.greet()) => greeting,
+                        () = &mut interrupted => {
+                            process.stop().await;
+                            bail!("stopped while starting");
+                        }
+                    };
+                    if matches!(greeting, Ok(true)) {
+                        return Ok(process);
                     }
-                };
-                if !matches!(greeting, Ok(true)) {
                     process.stop().await;
-                    return Err(program.silence(greeting.is_err()));
+                    if !program.leaves_shortcut(&process) {
+                        return Err(program.silence(greeting.is_err()));
+                    }
                 }
-                Ok(process)
             };
             let process = start.await.inspect_err(|error| program.log.push(&format!("mcphaven: {error:#}")))?;
             *slot = Some(Arc::clone(&process));
@@ -206,6 +215,24 @@ impl Program {
         let home = runner.homes.open(&self.definition.home)?;
         let open = format!("http://127.0.0.1:{}/open/{}", runner.config.listen.port(), self.open_token);
         Process::spawn(self, &home, &open, shared, Arc::clone(&runner.running)).await.map(Arc::new)
+    }
+
+    pub fn shortcut(&self) -> Option<Arc<Shortcut>> {
+        lock(&self.shortcut).clone()
+    }
+
+    pub fn remember(&self, shortcut: Shortcut) {
+        *lock(&self.shortcut) = Some(Arc::new(shortcut));
+    }
+
+    pub fn forget_shortcut(&self) {
+        lock(&self.shortcut).take();
+    }
+
+    /// Goes back to the full command. Returns whether that is worth a try after this process has failed.
+    fn leaves_shortcut(&self, failed: &Process) -> bool {
+        self.forget_shortcut();
+        failed.takes_shortcut
     }
 
     fn silence(&self, too_long: bool) -> anyhow::Error {

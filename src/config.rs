@@ -87,8 +87,12 @@ pub struct RunnerConfig {
     #[arg(long, env = "MCPHAVEN_IDLE_SECONDS", default_value = "1800", value_parser = seconds)]
     pub idle: Duration,
     /// Processes of all local servers together. Every client gets one of its own for each server it uses.
-    #[arg(long, env = "MCPHAVEN_MAX_PROCESSES", default_value = "20")]
+    #[arg(long, env = "MCPHAVEN_MAX_PROCESSES", default_value = "12")]
     pub max_processes: usize,
+    /// Whether local servers may reach the network this machine is in. `false` takes the right to change the container's
+    /// network, so nothing is done about it unless asked.
+    #[arg(long, env = "MCPHAVEN_LOCAL_NETWORK")]
+    pub local_network: Option<bool>,
     /// Folder for the files of local servers. Each gets its own, and as root also a user of its own.
     #[arg(long, env = "MCPHAVEN_PROGRAMS_DIR", default_value = "/programs")]
     pub programs_dir: PathBuf,
