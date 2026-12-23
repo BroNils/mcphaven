@@ -86,7 +86,9 @@ browse() {
   mcp https://localhost:8443/mcp/pages -H "mcp-session-id: $session" -d "$(printf "$call" browser_evaluate '{"function":"() => document.title"}')" >> "page-$1"
 }
 browse mine & browse yours & wait
-for page in mine yours; do grep -q "Result.*\\\"$page\\\"" "page-$page" || { cat "page-$page"; fail "the browser does not show the page of its client"; }; done
+for page in mine yours; do
+  grep -qF "### Result\\n\\\"$page\\\"" "page-$page" || { cat "page-$page"; fail "the browser does not show the page of its client"; }
+done
 docker compose exec -T runner cat /sys/fs/cgroup/memory.current | awk '{ print "with two browsers, the runner uses " int($1 / 1048576) " MB" }'
 api "$gateway/api/servers/pages" -X DELETE
 
