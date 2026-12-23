@@ -1,0 +1,28 @@
+name: Something does not work
+description: A server, a login, a client or the dashboard misbehaves
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Please remove keys, tokens and private addresses before you post. For a security problem, use [private reporting](https://github.com/BroNils/mcphaven/security/advisories/new) instead.
+  - type: textarea
+    id: what
+    attributes:
+      label: What did you do, what did you expect, and what happened?
+    validations: { required: true }
+  - type: textarea
+    id: activity
+    attributes:
+      label: What does the dashboard say?
+      description: The entry under “Activity”, the state of the server, or its program log.
+  - type: input
+    id: version
+    attributes:
+      label: Version of mcphaven
+      description: At the bottom left of the dashboard.
+    validations: { required: true }
+  - type: input
+    id: server
+    attributes:
+      label: The MCP server and the client
+      placeholder: npx -y some-server, Claude Code 2.1

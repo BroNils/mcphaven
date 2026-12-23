@@ -708,3 +708,19 @@ async fn everything_can_be_taken_along() {
         json!({ "mcpServers": { "a": { "type": "http", "url": "https://a.example/mcp", "headers": { "X-Key": "k" } } } });
     assert_eq!(export, expected);
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_session_at_the_one_address_outlives_a_restart_but_not_its_end() {
+    let gateway = Gateway::start().await;
+    let ping = async |gateway: &Gateway| {
+        let request = gateway.http.post(format!("{}/mcp", gateway.url)).bearer_auth(gateway.key("default").await);
+        let ping = json!({ "jsonrpc": "2.0", "id": 1, "method": "ping" });
+        request.header("mcp-session-id", "session-of-before").json(&ping).send().await.unwrap().status()
+    };
+    assert_eq!(ping(&gateway).await, StatusCode::OK);
+    let gateway = gateway.restart().await;
+    assert_eq!(ping(&gateway).await, StatusCode::OK);
+    let end = gateway.http.delete(format!("{}/mcp", gateway.url)).bearer_auth(gateway.key("default").await);
+    assert!(end.header("mcp-session-id", "session-of-before").send().await.unwrap().status().is_success());
+    assert_eq!(ping(&gateway).await, StatusCode::NOT_FOUND);
+}

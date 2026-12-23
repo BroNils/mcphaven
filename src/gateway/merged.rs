@@ -4,7 +4,7 @@
 //! This speaks the protocol with sessions. Newer clients fall back to it when they are refused.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, VecDeque},
     fmt::Write,
     sync::{
         Arc, Mutex, MutexGuard, PoisonError,
@@ -49,7 +49,12 @@ const LONGEST_INSTRUCTIONS: usize = 400;
 
 /// The clients that use the merged address.
 #[derive(Default)]
-pub struct Clients(Mutex<HashMap<(String, String), Arc<Client>>>);
+pub struct Clients {
+    /// By the name of the key and the session id.
+    present: Mutex<HashMap<(String, String), Arc<Client>>>,
+    /// The latest sessions that clients have ended themselves.
+    ended: Mutex<VecDeque<String>>,
+}
 
 /// With one server, once it has begun.
 type Conversation = Arc<AsyncMutex<Option<Arc<Session>>>>;
@@ -71,7 +76,7 @@ impl Clients {
     /// The client with this session. An unknown one is taken in: after a restart of the gateway, clients that cannot begin
     /// anew just go on.
     fn get(&self, key: &str, id: &str) -> Option<Arc<Client>> {
-        let mut clients = lock(&self.0);
+        let mut clients = lock(&self.present);
         let place = (key.to_owned(), id.to_owned());
         if clients.len() >= MOST_CLIENTS && !clients.contains_key(&place) {
             return None;
@@ -81,8 +86,15 @@ impl Clients {
         Some(client)
     }
 
-    fn remove(&self, key: &str, id: &str) -> Option<Arc<Client>> {
-        lock(&self.0).remove(&(key.to_owned(), id.to_owned()))
+    fn end(&self, key: &str, id: &str) -> Option<Arc<Client>> {
+        let mut ended = lock(&self.ended);
+        ended.truncate(MOST_CLIENTS - 1);
+        ended.push_front(id.to_owned());
+        lock(&self.present).remove(&(key.to_owned(), id.to_owned()))
+    }
+
+    fn has_ended(&self, id: &str) -> bool {
+        lock(&self.ended).iter().any(|ended| ended == id)
     }
 }
 
@@ -90,7 +102,7 @@ impl Clients {
 pub async fn forget_quiet(haven: &Arc<Haven>) {
     let quiet: Vec<_> = {
         let is_quiet = |client: &Client| client.last_used.load(Ordering::Relaxed) + QUIET < util::now();
-        lock(&haven.clients.0).extract_if(|_, client| is_quiet(client)).map(|(_, client)| client).collect()
+        lock(&haven.clients.present).extract_if(|_, client| is_quiet(client)).map(|(_, client)| client).collect()
     };
     for client in quiet {
         client.leave(haven).await;
@@ -110,11 +122,14 @@ pub async fn serve(haven: &Arc<Haven>, presented: &str, method: Method, headers:
         return StatusCode::FORBIDDEN.into_response();
     }
     let session = headers.get(SESSION).and_then(|id| id.to_str().ok()).filter(|id| (16..=128).contains(&id.len()));
+    if session.is_some_and(|id| haven.clients.has_ended(id)) {
+        return StatusCode::NOT_FOUND.into_response();
+    }
     match method {
         Method::POST => {}
         Method::GET => return news(haven),
         Method::DELETE => {
-            if let Some(client) = session.and_then(|id| haven.clients.remove(&key_name, id)) {
+            if let Some(client) = session.and_then(|id| haven.clients.end(&key_name, id)) {
                 client.leave(haven).await;
             }
             return StatusCode::NO_CONTENT.into_response();
