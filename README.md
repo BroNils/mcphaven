@@ -183,6 +183,11 @@ flowchart LR
     haven --> browser["<b>browser</b><br>login pages of<br>local servers"]
   end
   haven -- renews the login --> remote([Servers on the internet])
+  classDef part fill:#0f4a51,stroke:#7fd8ab,color:#e9f3f2
+  classDef around fill:#e9f3f2,stroke:#5b9a9a,color:#03383e
+  class haven,runner,browser part
+  class laptop,cloud,editor,remote around
+  style server fill:transparent,stroke:#5b9a9a
 ```
 
 One static Rust binary in three containers. **haven** holds the logins. **runner** runs other people's code and **browser** shows other people's pages, so they know none of your logins. A refresh token is renewed once for everybody, and the new one is on disk before anyone can lose it. [docs/architecture.md](docs/architecture.md) explains the decisions behind this.
