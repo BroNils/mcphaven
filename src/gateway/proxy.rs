@@ -27,6 +27,7 @@ use crate::{
 
 /// Large enough for tools that take files as base64, small enough that a mistake cannot exhaust the memory.
 pub const LARGEST_REQUEST: usize = 32 * 1024 * 1024;
+const LONGEST_EXPLANATION: usize = 16 * 1024;
 const ACCEL_BUFFERING: HeaderName = HeaderName::from_static("x-accel-buffering");
 
 pub async fn handle(
@@ -98,6 +99,14 @@ async fn serve(
     let started = Instant::now();
     let answer = forward(haven, &server, method, request_headers, request_body).await;
     let elapsed = started.elapsed();
+    let answer = match answer {
+        // The runner explains itself in words, which are worth more than the status.
+        Ok(answer) if answer.status().is_server_error() && matches!(server.spec.transport, Transport::Local { .. }) => {
+            let words = util::read_at_most(answer, LONGEST_EXPLANATION).await;
+            words.and_then(|words| Err(anyhow::anyhow!("{}", String::from_utf8_lossy(&words))))
+        }
+        answer => answer,
+    };
     let problem = match &answer {
         Ok(answer) if answer.status() == StatusCode::UNAUTHORIZED => Some("needs a login".to_owned()),
         Ok(answer) if answer.status().is_server_error() => Some(format!("the server answered {}", answer.status())),
@@ -117,7 +126,7 @@ async fn serve(
             (StatusCode::BAD_GATEWAY, text).into_response()
         }
         Ok(answer) => relay(answer, filters.then_some(&server)),
-        Err(_) => (StatusCode::BAD_GATEWAY, format!("mcphaven: “{name}” cannot be reached.\n")).into_response(),
+        Err(error) => (StatusCode::BAD_GATEWAY, format!("mcphaven: “{name}” does not work: {error:#}\n")).into_response(),
     }
 }
 

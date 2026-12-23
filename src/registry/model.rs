@@ -65,6 +65,9 @@ pub enum Transport {
         /// Name of the folder it keeps its files in. Unlike the server's name it never changes.
         #[serde(default = "new_home")]
         home: String,
+        /// One process for all clients, which saves memory. Only right for servers that remember nothing.
+        #[serde(default)]
+        shared: bool,
     },
 }
 

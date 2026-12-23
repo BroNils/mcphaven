@@ -43,10 +43,12 @@ for line in sys.stdin:
         send({"id": number, "result": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
                                        "serverInfo": {"name": "stdio_server", "version": "1.0"}}})
     elif method == "tools/list":
-        names = ["close", "echo", "env", "hold", "login", "pid", "quit", "release", "slow"]
+        names = ["announce", "close", "echo", "env", "hold", "login", "pid", "quit", "release", "slow"]
         send({"id": number, "result": {"tools": [{"name": name, "inputSchema": {"type": "object"}} for name in names]}})
     elif "error" in message:
         answer(number, "done")
+    elif "result" in message:
+        answer(asked, json.dumps(message["result"]))
     elif method == "notifications/cancelled":
         held.remove(params["requestId"])
     elif method == "tools/call":
@@ -66,6 +68,9 @@ for line in sys.stdin:
             while not Returned.path:
                 waiting.handle_request()
             answer(number, Returned.path.pop())
+        elif name == "announce":
+            send({"method": "notifications/tools/list_changed"})
+            answer(number, "announced")
         elif name == "hold":
             held.append(number)
         elif name == "release":
@@ -76,6 +81,7 @@ for line in sys.stdin:
             token = params["_meta"]["progressToken"]
             send({"method": "notifications/progress", "params": {"progressToken": token, "progress": 1}})
             # Answered once the runner has refused this, whatever else arrives in between.
+            asked = number
             send({"id": number, "method": "roots/list"})
         else:
             answer(number, {"echo": params.get("arguments", {}).get("text"), "env": json.dumps(dict(os.environ)),

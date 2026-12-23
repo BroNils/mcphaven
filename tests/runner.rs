@@ -9,7 +9,14 @@ use serde_json::{Value, json};
 use support::Gateway;
 use tokio::time;
 
+/// A program that all clients share, which lets the tests talk to it without a session.
 fn program() -> Value {
+    let mut program = private_program();
+    program["shared"] = json!(true);
+    program
+}
+
+fn private_program() -> Value {
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/stdio_server.py");
     json!({ "kind": "local", "command": "python3", "args": [script], "env": { "ANSWER": "42" } })
 }
@@ -40,7 +47,7 @@ async fn the_official_client_can_use_a_local_server() {
     assert_eq!((&server["probe"]["outcome"], &server["probe"]["title"]), (&json!("ready"), &json!("stdio_server")));
 
     let client = ().serve(StreamableHttpClientTransport::from_uri(gateway.address("local").await)).await.unwrap();
-    assert_eq!(client.list_all_tools().await.unwrap().len(), 9);
+    assert_eq!(client.list_all_tools().await.unwrap().len(), 10);
     let arguments = json!({ "text": "hi" }).as_object().cloned().unwrap();
     let answer = client.call_tool(CallToolRequestParams::new("echo").with_arguments(arguments)).await.unwrap();
     assert_eq!(answer.content[0].as_text().unwrap().text, "hi");
@@ -125,7 +132,7 @@ async fn newer_clients_are_told_to_use_the_handshake() {
 #[tokio::test(flavor = "multi_thread")]
 async fn a_command_that_does_not_exist_is_explained() {
     let gateway = Gateway::start().await;
-    gateway.add("local", json!({ "kind": "local", "command": "no-such-program" })).await;
+    gateway.add("local", json!({ "kind": "local", "command": "no-such-program", "shared": true })).await;
     let server = gateway.checked("local").await;
     assert_eq!(server["probe"]["outcome"], "failed");
     let log: Vec<String> =
@@ -277,4 +284,132 @@ async fn a_program_removed_while_starting_is_gone_before_its_files_are() {
     assert!(std::path::Path::new(&process).exists());
     gateway.http.delete(format!("{}/api/servers/local", gateway.url)).send().await.unwrap();
     assert!(!std::path::Path::new(&process).exists());
+}
+
+/// A client with a session of its own, like every client that follows the protocol.
+struct Client<'a> {
+    gateway: &'a Gateway,
+    address: String,
+    session: String,
+}
+
+impl<'a> Client<'a> {
+    async fn hello(gateway: &'a Gateway) -> reqwest::Response {
+        let params = json!({ "protocolVersion": "2025-11-25", "capabilities": { "roots": {} }, "clientInfo": { "name": "test", "version": "1" } });
+        let hello = json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": params });
+        gateway.http.post(gateway.address("local").await).json(&hello).send().await.unwrap()
+    }
+
+    async fn connect(gateway: &'a Gateway) -> Self {
+        let answer = Self::hello(gateway).await;
+        let session = answer.headers()["mcp-session-id"].to_str().unwrap().to_owned();
+        assert_eq!(answer.json::<Value>().await.unwrap()["result"]["serverInfo"]["name"], "stdio_server");
+        let client = Self { gateway, address: gateway.address("local").await, session };
+        client.send(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" })).await;
+        client
+    }
+
+    async fn send(&self, message: &Value) -> reqwest::Response {
+        self.gateway.http.post(&self.address).header("mcp-session-id", &self.session).json(message).send().await.unwrap()
+    }
+
+    async fn call(&self, tool: &str, extra: Value) -> reqwest::Response {
+        let mut params = extra;
+        params["name"] = json!(tool);
+        self.send(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params })).await
+    }
+
+    async fn pid(&self) -> String {
+        text(&self.call("pid", json!({})).await.text().await.unwrap())
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn every_client_has_a_process_of_its_own() {
+    let gateway = Gateway::start().await;
+    gateway.add("local", private_program()).await;
+    assert_eq!(gateway.checked("local").await["probe"]["outcome"], "ready");
+    let (first, second) = future::join(Client::connect(&gateway), Client::connect(&gateway)).await;
+    let pid = first.pid().await;
+    assert_ne!(pid, second.pid().await);
+    assert_eq!(pid, first.pid().await, "and keeps it");
+    assert_eq!(gateway.server("local").await["processes"], 2, "the one that was looked at has ended");
+
+    // What one holds back does not concern the other.
+    let (held, released) = future::join(first.call("hold", json!({})), async {
+        time::sleep(Duration::from_millis(200)).await;
+        let others = text(&second.call("release", json!({})).await.text().await.unwrap());
+        (others, text(&first.call("release", json!({})).await.text().await.unwrap()))
+    })
+    .await;
+    assert_eq!(released, ("0".to_owned(), "1".to_owned()));
+    assert_eq!(text(&held.text().await.unwrap()), "released");
+
+    let bye = gateway.http.delete(&first.address).header("mcp-session-id", &first.session).send().await.unwrap();
+    assert_eq!(bye.status(), StatusCode::NO_CONTENT);
+    assert!(!std::path::Path::new(&format!("/proc/{}", pid.split(' ').next().unwrap())).exists());
+    assert_eq!(first.call("pid", json!({})).await.status(), StatusCode::NOT_FOUND, "which tells the client to begin anew");
+    second.pid().await;
+
+    let stranger = gateway.http.post(&first.address).json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
+    assert_eq!(stranger.send().await.unwrap().status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_program_can_ask_its_client_and_send_it_news() {
+    let gateway = Gateway::start().await;
+    gateway.add("local", private_program()).await;
+    let client = Client::connect(&gateway).await;
+    let listen =
+        gateway.http.get(&client.address).header("mcp-session-id", &client.session).header("accept", "text/event-stream");
+    let mut news = listen.send().await.unwrap();
+    assert_eq!(news.status(), StatusCode::OK);
+    client.call("announce", json!({})).await.text().await.unwrap();
+    let heard = String::from_utf8(news.chunk().await.unwrap().unwrap().to_vec()).unwrap();
+    assert_eq!(events(&heard)[0]["method"], "notifications/tools/list_changed");
+
+    let mut answer = client.call("slow", json!({ "_meta": { "progressToken": "tok" } })).await;
+    let mut heard = String::new();
+    while !heard.contains("roots/list") {
+        heard += std::str::from_utf8(&answer.chunk().await.unwrap().unwrap()).unwrap();
+    }
+    let question = events(&heard).pop().unwrap();
+    let roots = json!({ "roots": [{ "uri": "file:///mine" }] });
+    let taken = client.send(&json!({ "jsonrpc": "2.0", "id": question["id"], "result": roots })).await;
+    assert_eq!(taken.status(), StatusCode::ACCEPTED);
+    assert!(text(&answer.text().await.unwrap()).contains("file:///mine"));
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn there_is_a_limit_and_it_is_explained() {
+    let gateway = Gateway::start().await;
+    gateway.add("local", private_program()).await;
+    gateway.checked("local").await;
+    let mut clients = Vec::new();
+    for _ in 0..4 {
+        clients.push(Client::connect(&gateway).await);
+    }
+    let refused = Client::hello(&gateway).await;
+    assert_eq!(refused.status(), StatusCode::BAD_GATEWAY);
+    assert!(refused.text().await.unwrap().contains("all 4 places"));
+    assert!(gateway.server("local").await["failures"][0]["reason"].to_string().contains("MCPHAVEN_MAX_PROCESSES"));
+    let first = clients.swap_remove(0);
+    gateway.http.delete(&first.address).header("mcp-session-id", &first.session).send().await.unwrap();
+    Client::connect(&gateway).await.pid().await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_impatient_client_finds_its_process_when_it_comes_back() {
+    let gateway = Gateway::start().await;
+    let mut program = private_program();
+    program["env"]["DELAY"] = json!("1.5");
+    gateway.add("local", program).await;
+    gateway.checked("local").await;
+    let hello = Client::hello(&gateway);
+    assert!(time::timeout(Duration::from_millis(500), hello).await.is_err());
+    time::sleep(Duration::from_millis(1500)).await;
+    let started = time::Instant::now();
+    Client::connect(&gateway).await.pid().await;
+    assert!(started.elapsed() < Duration::from_secs(1), "it is the one that was started before");
+    assert_eq!(gateway.server("local").await["processes"], 1);
 }

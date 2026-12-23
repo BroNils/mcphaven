@@ -25,7 +25,7 @@ use crate::{
     oauth,
     probe::{self, Probe},
     registry::{OAuthClient, Registry, Server, ServerSpec, Transport, new_home, slug},
-    runner::{Definition, Programs},
+    runner::{self, Definition, Programs},
     state::Haven,
     util,
 };
@@ -62,12 +62,14 @@ struct ServerView {
     hidden_tools: BTreeSet<String>,
     /// The page on which a local server wants the person to log in.
     login_page: Option<String>,
+    /// Running processes of a local server.
+    processes: Option<usize>,
     stats: Summary,
     failures: Vec<Failure>,
 }
 
 pub async fn state(State(haven): Shared) -> Json<StateView> {
-    let logins = haven.local_logins().await;
+    let status = haven.local_status().await;
     let registry = haven.registry();
     Json(StateView {
         endpoint: haven.endpoint().into(),
@@ -75,11 +77,11 @@ pub async fn state(State(haven): Shared) -> Json<StateView> {
         has_browser: haven.browser.is_some(),
         keys: registry.keys.iter().map(keys::view).collect(),
         notify: registry.notify.as_ref().and_then(|target| target.host_str().map(str::to_owned)),
-        servers: registry.servers.values().map(|server| view(server, logins.get(&server.spec.name).cloned())).collect(),
+        servers: registry.servers.values().map(|server| view(server, status.get(&server.spec.name))).collect(),
     })
 }
 
-fn view(server: &Server, login_page: Option<String>) -> ServerView {
+fn view(server: &Server, status: Option<&runner::Status>) -> ServerView {
     ServerView {
         name: server.spec.name.clone(),
         enabled: server.spec.enabled,
@@ -88,7 +90,8 @@ fn view(server: &Server, login_page: Option<String>) -> ServerView {
         logged_in: server.live.credentials.load().is_some(),
         probe: server.live.probe.load_full(),
         hidden_tools: server.spec.hidden_tools.clone(),
-        login_page,
+        login_page: status.and_then(|status| status.login.clone()),
+        processes: status.map(|status| status.processes),
         stats: server.live.stats.summary(),
         failures: server.live.failures.latest(),
     }
@@ -101,8 +104,8 @@ fn without_secrets(transport: &Transport) -> Value {
         Transport::Http { url, headers, client } => {
             json!({ "kind": "http", "url": url, "headers": names(headers), "client_id": client.as_ref().map(|client| &client.id) })
         }
-        Transport::Local { command, args, env, .. } => {
-            json!({ "kind": "local", "command": command, "args": args, "env": names(env) })
+        Transport::Local { command, args, env, shared, .. } => {
+            json!({ "kind": "local", "command": command, "args": args, "env": names(env), "shared": shared })
         }
     }
 }
@@ -186,7 +189,7 @@ pub struct Edit {
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum TransportEdit {
     Http { url: url::Url, headers: SecretEdits, client_id: Option<String>, client_secret: Option<String> },
-    Local { command: String, args: Vec<String>, env: SecretEdits },
+    Local { command: String, args: Vec<String>, env: SecretEdits, shared: bool },
 }
 
 /// `null` keeps the value the gateway already has. Names that are missing are removed.
@@ -237,12 +240,12 @@ fn apply(edit: TransportEdit, old: &Transport) -> Transport {
             });
             Transport::Http { url, headers: merge(headers, old_headers), client }
         }
-        TransportEdit::Local { command, args, env } => {
+        TransportEdit::Local { command, args, env, shared } => {
             let (old_env, home) = match old {
                 Transport::Local { env, home, .. } => (Some(env), home.clone()),
                 Transport::Http { .. } => (None, new_home()),
             };
-            Transport::Local { command, args, env: merge(env, old_env), home }
+            Transport::Local { command, args, env: merge(env, old_env), home, shared }
         }
     }
 }
@@ -351,10 +354,9 @@ async fn sync_runner(haven: &Haven) -> bool {
     let registry = haven.registry_owned();
     let programs =
         registry.servers.values().filter(|server| server.spec.enabled).filter_map(|server| match &server.spec.transport {
-            Transport::Local { command, args, env, home } => {
-                let definition =
-                    Definition { command: command.clone(), args: args.clone(), env: env.clone(), home: home.clone() };
-                Some((server.spec.name.clone(), definition))
+            Transport::Local { command, args, env, home, shared } => {
+                let (command, args, env, home) = (command.clone(), args.clone(), env.clone(), home.clone());
+                Some((server.spec.name.clone(), Definition { command, args, env, home, shared: *shared }))
             }
             Transport::Http { .. } => None,
         });

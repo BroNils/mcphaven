@@ -18,6 +18,17 @@ pub struct Definition {
     pub env: BTreeMap<String, String>,
     /// Name of the folder it keeps its files in.
     pub home: String,
+    /// Whether all clients use one process.
+    #[serde(default)]
+    pub shared: bool,
+}
+
+/// How a program is doing.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Status {
+    /// The page on which it wants the person to log in.
+    pub login: Option<String>,
+    pub processes: usize,
 }
 
 /// A request to a page that a program offers on `localhost`, typically the end of a login.
@@ -80,9 +91,9 @@ impl RunnerClient {
         self.send(request).await.map(drop)
     }
 
-    /// Pages on which programs want the person to log in, by the program's name.
-    pub async fn logins(&self) -> anyhow::Result<BTreeMap<String, String>> {
-        let request = self.http.get(self.url.join("logins")?).timeout(Duration::from_secs(2));
+    /// How all programs are doing, by name.
+    pub async fn status(&self) -> anyhow::Result<BTreeMap<String, Status>> {
+        let request = self.http.get(self.url.join("status")?).timeout(Duration::from_secs(2));
         Ok(self.send(request).await?.json().await?)
     }
 

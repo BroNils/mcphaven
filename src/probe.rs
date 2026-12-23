@@ -4,6 +4,7 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
+use bytes::Bytes;
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -67,6 +68,12 @@ pub async fn run(haven: &Arc<Haven>, server: &Arc<Server>) {
 
 async fn look(haven: &Arc<Haven>, server: &Arc<Server>) -> anyhow::Result<Outcome> {
     let mut session = Session { haven, server, headers: HeaderMap::new(), meta: json!({}), budget: LARGEST_CHECK };
+    let outcome = ask(&mut session).await;
+    session.close().await;
+    outcome
+}
+
+async fn ask(session: &mut Session<'_>) -> anyhow::Result<Outcome> {
     let client = json!({ "name": "mcphaven", "version": env!("CARGO_PKG_VERSION") });
     let hello = json!({ "protocolVersion": LEGACY, "capabilities": {}, "clientInfo": client });
     let about = match session.call("initialize", hello).await? {
@@ -144,6 +151,13 @@ impl Session<'_> {
 
     async fn notify(&mut self, method: &'static str) -> anyhow::Result<()> {
         self.send(method, &json!({ "jsonrpc": "2.0", "method": method })).await.map(drop)
+    }
+
+    /// Says goodbye, so that nothing is kept for a client that does not come back.
+    async fn close(&self) {
+        if self.headers.contains_key("mcp-session-id") {
+            let _ = gateway::forward(self.haven, self.server, Method::DELETE, self.headers.clone(), Bytes::new()).await;
+        }
     }
 
     async fn send(&self, method: &'static str, message: &Value) -> anyhow::Result<reqwest::Response> {

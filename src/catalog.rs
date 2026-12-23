@@ -203,7 +203,7 @@ fn package(packages: Vec<Package>) -> Option<(Transport, Vec<Field>)> {
         args.push(value);
     }
     let (env, fields) = inputs(package.environment_variables);
-    Some((Transport::Local { command: command.into(), args, env, home: new_home() }, fields))
+    Some((Transport::Local { command: command.into(), args, env, home: new_home(), shared: false }, fields))
 }
 
 /// The values to start with, and what the person should know about each. Optional ones without a value are only described.

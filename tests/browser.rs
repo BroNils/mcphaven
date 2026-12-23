@@ -75,7 +75,7 @@ async fn a_person_logs_in_to_a_local_server_in_the_built_in_browser() {
     };
     let login = listen(|_| Router::new().route("/start", get(start)).route("/form", get(form))).await;
     let script = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/support/stdio_server.py");
-    gateway.add("local", json!({ "kind": "local", "command": "python3", "args": [script] })).await;
+    gateway.add("local", json!({ "kind": "local", "command": "python3", "args": [script], "shared": true })).await;
     gateway.checked("local").await;
     assert_eq!(gateway.state().await["has_browser"], true);
 

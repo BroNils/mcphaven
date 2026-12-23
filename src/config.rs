@@ -76,6 +76,9 @@ pub struct RunnerConfig {
     /// Stop a local server after this many seconds without a request. The next request starts it again.
     #[arg(long, env = "MCPHAVEN_IDLE_SECONDS", default_value = "1800", value_parser = seconds)]
     pub idle: Duration,
+    /// Processes of all local servers together. Every client gets one of its own for each server it uses.
+    #[arg(long, env = "MCPHAVEN_MAX_PROCESSES", default_value = "20")]
+    pub max_processes: usize,
     /// Folder for the files of local servers. Each gets its own, and as root also a user of its own.
     #[arg(long, env = "MCPHAVEN_PROGRAMS_DIR", default_value = "/programs")]
     pub programs_dir: PathBuf,

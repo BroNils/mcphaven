@@ -23,7 +23,7 @@ use crate::{
     error::ApiError,
     oauth::{Credentials, PendingLogins},
     registry::{Registry, Server, Store},
-    runner::RunnerClient,
+    runner::{self, RunnerClient},
 };
 
 /// Everything the gateway shares between requests.
@@ -37,8 +37,8 @@ pub struct Haven {
     registry: ArcSwap<Registry>,
     store: Arc<Mutex<Store>>,
     runner_online: AtomicBool,
-    /// What the runner last said about local servers that want a login.
-    local_logins: ArcSwap<BTreeMap<String, String>>,
+    /// What the runner last said about the local servers.
+    local_status: ArcSwap<BTreeMap<String, runner::Status>>,
 }
 
 impl Haven {
@@ -61,7 +61,7 @@ impl Haven {
             registry: ArcSwap::from_pointee(registry),
             store: Arc::new(Mutex::new(store)),
             runner_online: AtomicBool::new(false),
-            local_logins: ArcSwap::default(),
+            local_status: ArcSwap::default(),
             http,
             config,
         }))
@@ -86,15 +86,15 @@ impl Haven {
         self.store.lock().await.seal(&self.registry.load_full())
     }
 
-    /// Login pages of local servers by the server's name. When the runner is slow to answer, the last ones count: the
-    /// person may be in the middle of such a login.
-    pub async fn local_logins(&self) -> Arc<BTreeMap<String, String>> {
+    /// How local servers are doing, by name. When the runner is slow to answer, what it said last counts: the person may be
+    /// in the middle of a login.
+    pub async fn local_status(&self) -> Arc<BTreeMap<String, runner::Status>> {
         if let Some(runner) = self.runner.as_ref().filter(|_| self.runner_online())
-            && let Ok(logins) = runner.logins().await
+            && let Ok(status) = runner.status().await
         {
-            self.local_logins.store(Arc::new(logins));
+            self.local_status.store(Arc::new(status));
         }
-        self.local_logins.load_full()
+        self.local_status.load_full()
     }
 
     pub fn runner_online(&self) -> bool {

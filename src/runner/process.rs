@@ -1,22 +1,20 @@
 use std::{
     collections::HashMap,
     env, io,
-    pin::Pin,
     process::Stdio,
     sync::{
-        Arc, Mutex, MutexGuard, PoisonError,
-        atomic::{AtomicU64, Ordering},
+        Arc, Mutex, MutexGuard, OnceLock, PoisonError,
+        atomic::{AtomicU64, AtomicUsize, Ordering},
     },
     time::Duration,
 };
 
-use anyhow::{Context, bail};
 use rustix::process::{Pid, Signal, kill_process_group};
 use serde_json::{Map, Value, json};
 use tokio::{
     io::{AsyncBufReadExt, AsyncRead, AsyncReadExt, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin, ChildStdout, Command},
-    sync::{futures::Notified, mpsc, watch},
+    sync::{mpsc, watch},
     task::JoinHandle,
     time,
 };
@@ -25,16 +23,15 @@ use super::{Definition, home::Home, login, program::Program};
 use crate::util;
 
 const PROTOCOL: &str = "2025-11-25";
-/// The first start downloads the program's package, on whatever connection there is.
-const PATIENCE: Duration = Duration::from_mins(5);
 const TIME_TO_QUIT: Duration = Duration::from_secs(3);
 /// Tools may return files as base64. A program that never ends its line must not fill the memory.
 const LONGEST_LINE: u64 = 64 * 1024 * 1024;
 
-/// A running program. Requests of all clients go to it under ids of our own, so equal ids cannot collide.
+/// A running program. Requests go to it under ids of our own, so equal ids of different clients cannot collide.
 pub struct Process {
-    /// What it answered to `initialize`. `None` for programs that speak only the newer, handshake-free protocol.
-    pub greeting: Option<Value>,
+    /// What it answered to `initialize`. Missing for programs that speak only the newer, handshake-free protocol, and for
+    /// those that belong to one client, which has the answer itself.
+    greeting: OnceLock<Value>,
     link: Arc<Link>,
     quit: watch::Sender<bool>,
     ended: watch::Receiver<bool>,
@@ -46,6 +43,10 @@ struct Link {
     waiting: Mutex<Option<HashMap<u64, Waiting>>>,
     next_id: AtomicU64,
     last_used: AtomicU64,
+    /// Whether several clients use it. Then nobody can tell which one the program means when it speaks up by itself.
+    shared: bool,
+    /// The client's open stream for what does not belong to a request.
+    listener: Mutex<Option<mpsc::UnboundedSender<Value>>>,
 }
 
 /// A request that has no answer yet, and what the client called it.
@@ -53,25 +54,30 @@ struct Waiting {
     id: Value,
     progress_token: Option<Value>,
     answers: mpsc::UnboundedSender<Value>,
+    /// Whether the client reads the answer as a stream, in which other messages fit.
+    is_stream: bool,
 }
 
 impl Process {
-    /// Starts a program and greets it. When it is interrupted, it still waits for the program to be gone: whoever comes
-    /// next may use the same folder and user.
-    pub async fn start(
-        definition: &Definition,
+    pub async fn spawn(
+        program: &Arc<Program>,
         home: &Home,
         open: &str,
-        program: &Arc<Program>,
-        interrupted: Pin<&mut Notified<'_>>,
+        shared: bool,
+        running: Arc<AtomicUsize>,
     ) -> anyhow::Result<Self> {
+        let definition = &program.definition;
+        // While this is held, no other process can end as the last one and take the new one with it.
+        let mut alive = program.alive.lock().await;
         let mut child = command(definition, home, open).spawn().map_err(|error| match error.kind() {
             io::ErrorKind::NotFound => anyhow::anyhow!("the runner has no program named “{}”", definition.command),
             _ => anyhow::anyhow!("cannot start “{}”: {error}", definition.command),
         })?;
-        let stdin = child.stdin.take().context("no stdin")?;
-        let stdout = child.stdout.take().context("no stdout")?;
-        let stderr = child.stderr.take().context("no stderr")?;
+        *alive += 1;
+        running.fetch_add(1, Ordering::SeqCst);
+        drop(alive);
+        let (stdin, stdout, stderr) = (child.stdin.take(), child.stdout.take(), child.stderr.take());
+        let (Some(stdin), Some(stdout), Some(stderr)) = (stdin, stdout, stderr) else { unreachable!("all are piped") };
         tokio::spawn({
             let program = Arc::clone(program);
             async move { each_line(stderr, |line| program.wrote(&String::from_utf8_lossy(line))).await }
@@ -83,56 +89,49 @@ impl Process {
             waiting: Mutex::new(Some(HashMap::new())),
             next_id: AtomicU64::new(1),
             last_used: AtomicU64::new(util::now()),
+            shared,
+            listener: Mutex::default(),
         });
         let (quit, quit_requested) = watch::channel(false);
         let (has_ended, ended) = watch::channel(false);
         tokio::spawn(write(stdin, lines));
         let reader = tokio::spawn(read(stdout, Arc::clone(&link)));
-        let owner = (home.clone(), Arc::clone(program));
+        let owner = Owner { home: home.clone(), program: Arc::clone(program), running };
         tokio::spawn(supervise(child, reader, quit_requested, has_ended, Arc::clone(&link), owner));
-
-        let mut process = Self { greeting: None, link, quit, ended };
-        let greeting = tokio::select! {
-            greeting = time::timeout(PATIENCE, process.greet()) => greeting,
-            () = interrupted => {
-                process.stop().await;
-                bail!("stopped while starting");
-            }
-        };
-        match greeting {
-            Ok(Ok(greeting)) => process.greeting = greeting,
-            Ok(Err(error)) => {
-                process.stop().await;
-                let last = program.log.lines().pop().map(|line| format!(" Its last words: {line}")).unwrap_or_default();
-                return Err(error.context(format!("“{}” did not start.{last}", definition.command)));
-            }
-            Err(_) => {
-                process.stop().await;
-                bail!("“{}” said nothing for {} seconds", definition.command, PATIENCE.as_secs());
-            }
-        }
-        Ok(process)
+        Ok(Self { greeting: OnceLock::new(), link, quit, ended })
     }
 
-    async fn greet(&self) -> anyhow::Result<Option<Value>> {
+    /// Introduces the gateway to a program that several clients will use. Returns whether it said anything.
+    pub async fn greet(&self) -> bool {
         let client = json!({ "name": "mcphaven", "version": env!("CARGO_PKG_VERSION") });
         // No capabilities: requests from the program could not be answered, because they do not say which client
         // they are meant for.
         let params = json!({ "protocolVersion": PROTOCOL, "capabilities": {}, "clientInfo": client });
         let Value::Object(hello) = json!({ "method": "initialize", "params": params }) else { unreachable!() };
-        let mut answer = Self::call_link(&self.link, hello).answer().await.context("it quit right away")?;
+        let Some(mut answer) = Self::call_link(&self.link, hello, false).answer().await else { return false };
         if answer["result"].is_object() {
             self.notify(&json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }));
-            return Ok(Some(answer["result"].take()));
+            let _ = self.greeting.set(answer["result"].take());
         }
-        Ok(None)
+        true
     }
 
-    pub fn call(process: &Arc<Self>, message: Map<String, Value>) -> Call {
-        Self::call_link(&process.link, message)
+    pub fn greeting(&self) -> Option<&Value> {
+        self.greeting.get()
     }
 
-    fn call_link(link: &Arc<Link>, mut message: Map<String, Value>) -> Call {
+    /// Opens the stream for messages that belong to no request. A newer stream replaces an older one.
+    pub fn listen(&self) -> mpsc::UnboundedReceiver<Value> {
+        let (sender, messages) = mpsc::unbounded_channel();
+        *self.link.listener.lock().unwrap_or_else(PoisonError::into_inner) = Some(sender);
+        messages
+    }
+
+    pub fn call(process: &Arc<Self>, message: Map<String, Value>, is_stream: bool) -> Call {
+        Self::call_link(&process.link, message, is_stream)
+    }
+
+    fn call_link(link: &Arc<Link>, mut message: Map<String, Value>, is_stream: bool) -> Call {
         let number = link.next_id.fetch_add(1, Ordering::Relaxed);
         link.last_used.store(util::now(), Ordering::Relaxed);
         let id = message.insert("id".into(), number.into()).unwrap_or(Value::Null);
@@ -142,12 +141,13 @@ impl Process {
         let progress_token = token.map(|token| std::mem::replace(token, number.into()));
         let (sender, answers) = mpsc::unbounded_channel();
         if let Some(waiting) = link.waiting().as_mut() {
-            waiting.insert(number, Waiting { id, progress_token, answers: sender });
+            waiting.insert(number, Waiting { id, progress_token, answers: sender, is_stream });
             link.send(&Value::Object(message));
         }
         Call { link: Arc::clone(link), number, answers }
     }
 
+    /// Hands over a message that gets no answer.
     pub fn notify(&self, message: &Value) {
         self.link.send(message);
     }
@@ -169,7 +169,7 @@ impl Process {
     }
 
     pub fn is_running(&self) -> bool {
-        !*self.ended.borrow()
+        !*self.ended.borrow() && !*self.quit.borrow()
     }
 
     /// How long nobody has needed this process.
@@ -202,13 +202,19 @@ impl Link {
     fn deliver(&self, mut message: Value) {
         self.last_used.store(util::now(), Ordering::Relaxed);
         if message.get("method").is_some() {
-            if let Some(id) = message.get("id") {
-                self.send(&refusal(id, &message));
+            let id = message.get("id").cloned();
+            if let Some(id) = id {
+                // The client answers with a message of its own, which goes back to the program as it is.
+                if message["method"] == "ping" || self.shared || !self.speak_up(message.clone(), true) {
+                    self.send(&refusal(&id, &message));
+                }
             } else if let Some(number) = message.pointer("/params/progressToken").and_then(Value::as_u64)
                 && let Some(waiting) = self.waiting().as_ref().and_then(|waiting| waiting.get(&number))
             {
                 message["params"]["progressToken"] = waiting.progress_token.clone().unwrap_or_default();
                 let _ = waiting.answers.send(message);
+            } else if !self.shared {
+                self.speak_up(message, false);
             }
             return;
         }
@@ -220,11 +226,33 @@ impl Link {
     }
 }
 
+impl Link {
+    /// Passes on what the program says without being asked. A question belongs into the stream of the request that caused
+    /// it, which most likely is the latest one. News belong into the stream that is there for them.
+    fn speak_up(&self, message: Value, is_question: bool) -> bool {
+        let to_request = |message: Value| {
+            let waiting = self.waiting();
+            let streams = waiting.iter().flatten().filter(|(_, waiting)| waiting.is_stream);
+            let latest = streams.max_by_key(|(number, _)| **number);
+            latest.is_some_and(|(_, waiting)| waiting.answers.send(message).is_ok())
+        };
+        let to_listener = |message: Value| {
+            let listener = self.listener.lock().unwrap_or_else(PoisonError::into_inner);
+            listener.as_ref().is_some_and(|listener| listener.send(message).is_ok())
+        };
+        if is_question {
+            to_request(message.clone()) || to_listener(message)
+        } else {
+            to_listener(message.clone()) || to_request(message)
+        }
+    }
+}
+
 fn refusal(id: &Value, message: &Value) -> Value {
     if message["method"] == "ping" {
         return json!({ "jsonrpc": "2.0", "id": id, "result": {} });
     }
-    let error = json!({ "code": -32601, "message": "mcphaven does not pass requests on to clients" });
+    let error = json!({ "code": -32601, "message": "no client can answer this" });
     json!({ "jsonrpc": "2.0", "id": id, "error": error })
 }
 
@@ -329,7 +357,7 @@ async fn supervise(
     mut quit: watch::Receiver<bool>,
     ended: watch::Sender<bool>,
     link: Arc<Link>,
-    (home, program): (Home, Arc<Program>),
+    owner: Owner,
 ) {
     let group = child.id().and_then(|id| Pid::from_raw(id.try_into().ok()?));
     let signal = |signal| group.map(|group| kill_process_group(group, signal));
@@ -345,13 +373,32 @@ async fn supervise(
     // Whatever is left of the group ignored the polite request, or was left behind by its parent.
     signal(Signal::KILL);
     let _ = child.wait().await;
-    home.end_everything().await;
-    // Nobody waits for the answer any more.
-    program.set_login(None);
+    owner.leave().await;
     // The last answers may still be in the pipe.
     if !reader.is_finished() {
         let _ = time::timeout(Duration::from_secs(1), reader).await;
     }
     ended.send_replace(true);
     link.waiting().take();
+    link.listener.lock().unwrap_or_else(PoisonError::into_inner).take();
+}
+
+/// What a process belongs to.
+struct Owner {
+    home: Home,
+    program: Arc<Program>,
+    running: Arc<AtomicUsize>,
+}
+
+impl Owner {
+    async fn leave(self) {
+        let mut alive = self.program.alive.lock().await;
+        *alive -= 1;
+        self.running.fetch_sub(1, Ordering::SeqCst);
+        if *alive == 0 {
+            self.home.end_everything().await;
+            // Nobody waits for the answer any more.
+            self.program.set_login(None);
+        }
+    }
 }

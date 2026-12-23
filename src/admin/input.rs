@@ -153,7 +153,7 @@ fn local(mut words: Vec<String>, env: BTreeMap<String, String>) -> Option<Transp
     if command == "npx" && !words.iter().any(|word| word == "-y" || word == "--yes") {
         words.insert(0, "-y".into());
     }
-    Some(Transport::Local { command, args: words, env, home: new_home() })
+    Some(Transport::Local { command, args: words, env, home: new_home(), shared: false })
 }
 
 fn suggest_name(transport: &Transport) -> String {
@@ -187,7 +187,7 @@ mod tests {
     fn program(words: &[&str], env: &[(&str, &str)]) -> Transport {
         let env = env.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect();
         let args = words[1..].iter().map(|word| (*word).to_owned()).collect();
-        Transport::Local { command: words[0].into(), args, env, home: String::new() }
+        Transport::Local { command: words[0].into(), args, env, home: String::new(), shared: false }
     }
 
     /// Folder names are random, so they are left out of the comparison.
