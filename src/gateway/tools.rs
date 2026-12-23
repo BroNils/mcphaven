@@ -1,13 +1,14 @@
-//! Keeps tools the person has hidden away from clients. This is the only part of the gateway that looks into messages,
-//! and it does so only for servers that have hidden tools.
+//! Keeps tools away from clients: those the person has hidden, and those that have changed while the person wants to be
+//! asked first. Only then are messages rewritten. All others pass as they are.
 
-use std::{collections::BTreeSet, io, sync::Arc};
+use std::{io, sync::Arc};
 
 use axum::http::Method;
 use bytes::Bytes;
 use futures_util::{Stream, StreamExt, stream};
 use serde_json::{Value, json};
 
+use super::events;
 use crate::{registry::Server, util};
 
 /// Tool lists are far smaller. Longer answers and lines are refused, because they are held in memory.
@@ -25,8 +26,7 @@ pub enum Verdict {
 }
 
 pub fn judge(server: &Server, method: &Method, request: &[u8]) -> Verdict {
-    let hidden = &server.spec.hidden_tools;
-    if hidden.is_empty() {
+    if server.spec.hidden_tools.is_empty() && !server.spec.guard {
         return Verdict::Pass;
     }
     match *method {
@@ -37,9 +37,10 @@ pub fn judge(server: &Server, method: &Method, request: &[u8]) -> Verdict {
     }
     let Ok(message) = serde_json::from_slice::<Value>(request) else { return Verdict::Unreadable };
     let messages = message.as_array().map_or(std::slice::from_ref(&message), Vec::as_slice);
+    let definitions = server.live.definitions.load();
     for message in messages {
         let name = message.pointer("/params/name").and_then(Value::as_str).unwrap_or_default();
-        if message["method"] == "tools/call" && hidden.contains(name) {
+        if message["method"] == "tools/call" && !definitions.allows_call(server, name) {
             let error = json!({ "code": -32602, "message": format!("Unknown tool: {name}") });
             return Verdict::Refuse(json!({ "jsonrpc": "2.0", "id": message["id"], "error": error }));
         }
@@ -53,21 +54,20 @@ pub fn filter(server: &Arc<Server>, answer: reqwest::Response, is_stream: bool) 
     if !is_stream {
         let whole = async move {
             let body = util::read_at_most(answer, LARGEST_LIST).await.map_err(io::Error::other)?;
-            Ok(without_hidden(&server.spec.hidden_tools, &body).unwrap_or(body).into())
+            Ok(without_hidden(&server, &body).unwrap_or(body).into())
         };
         return stream::once(whole).left_stream();
     }
     let events = stream::unfold(Some((answer.bytes_stream(), Vec::new(), server)), async |state| {
         let (mut chunks, mut buffer, server) = state?;
-        let hidden = &server.spec.hidden_tools;
         loop {
             match chunks.next().await {
                 Some(Ok(chunk)) if buffer.len() + chunk.len() <= LARGEST_LIST => {
                     buffer.extend_from_slice(&chunk);
                     let mut whole = Vec::new();
-                    while let Some(end) = end_of_event(&buffer) {
+                    while let Some(end) = events::end(&buffer) {
                         let rest = buffer.split_off(end);
-                        whole.extend(rewrite_event(hidden, &buffer));
+                        whole.extend(rewrite_event(&server, &buffer));
                         buffer = rest;
                     }
                     if !whole.is_empty() {
@@ -76,39 +76,23 @@ pub fn filter(server: &Arc<Server>, answer: reqwest::Response, is_stream: bool) 
                 }
                 Some(Ok(_)) => return Some((Err(io::Error::other("the server sends too much")), None)),
                 Some(Err(error)) => return Some((Err(io::Error::other(error)), None)),
-                None => return Some((Ok(rewrite_event(hidden, &buffer).into()), None)),
+                None => return Some((Ok(rewrite_event(&server, &buffer).into()), None)),
             }
         }
     });
     events.right_stream()
 }
 
-/// Where the first event ends: after an empty line.
-fn end_of_event(buffer: &[u8]) -> Option<usize> {
-    let mut start = 0;
-    for (end, _) in buffer.iter().enumerate().filter(|(_, byte)| **byte == b'\n') {
-        if matches!(&buffer[start..end], b"" | b"\r") {
-            return Some(end + 1);
-        }
-        start = end + 1;
-    }
-    None
-}
-
-/// An event can spread its data over several lines, which belong together.
-fn rewrite_event(hidden: &BTreeSet<String>, event: &[u8]) -> Vec<u8> {
-    let is_data = |line: &&[u8]| line.starts_with(b"data:");
-    let lines = || event.split_inclusive(|&byte| byte == b'\n');
-    let data: Vec<_> = lines().filter(is_data).map(|line| line["data:".len()..].trim_ascii()).collect();
-    let Some(message) = without_hidden(hidden, &data.join(&b'\n')) else { return event.to_vec() };
-    let others = lines().filter(|line| !is_data(line) && !line.trim_ascii().is_empty());
+fn rewrite_event(server: &Server, event: &[u8]) -> Vec<u8> {
+    let Some(message) = without_hidden(server, &events::data(event)) else { return event.to_vec() };
+    let others = events::lines(event).filter(|line| !events::is_data(line) && !line.trim_ascii().is_empty());
     let mut rewritten = others.collect::<Vec<_>>().concat();
     rewritten.extend_from_slice(&[b"data: ", message.as_slice(), b"\n\n"].concat());
     rewritten
 }
 
 /// The message without hidden tools, or `None` when it does not list any tools.
-fn without_hidden(hidden: &BTreeSet<String>, message: &[u8]) -> Option<Vec<u8>> {
+fn without_hidden(server: &Server, message: &[u8]) -> Option<Vec<u8>> {
     let mut message: Value = serde_json::from_slice(message).ok()?;
     let messages = match &mut message {
         Value::Array(messages) => messages.as_mut_slice(),
@@ -116,7 +100,8 @@ fn without_hidden(hidden: &BTreeSet<String>, message: &[u8]) -> Option<Vec<u8>> 
     };
     let mut lists = messages.iter_mut().filter_map(|message| message.pointer_mut("/result/tools")?.as_array_mut()).peekable();
     lists.peek()?;
-    lists.for_each(|tools| tools.retain(|tool| tool["name"].as_str().is_none_or(|name| !hidden.contains(name))));
+    let definitions = server.live.definitions.load();
+    lists.for_each(|tools| tools.retain(|tool| definitions.shows(server, tool)));
     serde_json::to_vec(&message).ok()
 }
 
@@ -126,8 +111,9 @@ mod tests {
 
     #[test]
     fn hidden_tools_disappear_from_lists_and_nothing_else_changes() {
-        let hidden = ["b".to_owned()].into();
-        let rewrite = |event: &str| String::from_utf8(rewrite_event(&hidden, event.as_bytes())).unwrap();
+        let spec = serde_json::json!({ "name": "x", "enabled": true, "hidden_tools": ["b"], "kind": "http", "url": "https://x" });
+        let server = Server { spec: serde_json::from_value(spec).unwrap(), live: Arc::default() };
+        let rewrite = |event: &str| String::from_utf8(rewrite_event(&server, event.as_bytes())).unwrap();
         let expected = "id: 1\ndata: {\"id\":1,\"result\":{\"nextCursor\":\"x\",\"tools\":[{\"name\":\"a\"}]}}\n\n";
         let list = r#"{"id":1,"result":{"tools":[{"name":"a"},{"name":"b"}],"nextCursor":"x"}}"#;
         assert_eq!(rewrite(&format!("id: 1\ndata: {list}\n\n")), expected);
@@ -136,12 +122,5 @@ mod tests {
         for other in ["event: message\ndata: {\"result\":{\"content\":[]}}\n\n", ": keep-alive\n\n", "data: text\n\n", ""] {
             assert_eq!(rewrite(other), other);
         }
-    }
-
-    #[test]
-    fn events_end_with_an_empty_line() {
-        assert_eq!(end_of_event(b"data: 1\n\ndata: 2\n\n"), Some(9));
-        assert_eq!(end_of_event(b"data: 1\r\n\r\nx"), Some(11));
-        assert_eq!(end_of_event(b"data: 1\ndata: 2\n"), None);
     }
 }

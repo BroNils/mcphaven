@@ -19,9 +19,11 @@ use super::{
     keys::{self, KeyView},
 };
 use crate::{
+    activity::{self, Entry, Outcome},
     catalog,
+    definitions::{self, Changes},
     error::ApiError,
-    gateway::{Failure, Summary},
+    gateway::{self, Summary},
     oauth,
     probe::{self, Probe},
     registry::{OAuthClient, Registry, Server, ServerSpec, Transport, new_home, slug},
@@ -32,6 +34,10 @@ use crate::{
 
 /// Seconds until a server that did not work is checked again.
 const SECOND_LOOK: u64 = 5 * 60;
+/// How many failures the page of a server shows.
+const FAILURES: usize = 10;
+/// And the page with everything.
+const ENTRIES: usize = 300;
 /// Seconds between two looks at a server that works, so that trouble is noticed before someone needs it.
 const ROUND: u64 = 30 * 60;
 
@@ -52,6 +58,7 @@ pub struct StateView {
 }
 
 #[derive(Serialize)]
+#[expect(clippy::struct_excessive_bools, reason = "each answers a question of its own")]
 struct ServerView {
     name: String,
     enabled: bool,
@@ -65,7 +72,19 @@ struct ServerView {
     /// Running processes of a local server.
     processes: Option<usize>,
     stats: Summary,
-    failures: Vec<Failure>,
+    failures: Vec<Entry>,
+    /// The tools as the server shows them, also those that clients do not get to see.
+    tools: Vec<ToolView>,
+    guard: bool,
+    /// What the server has changed since the person last looked.
+    changes: Option<Changes>,
+}
+
+#[derive(Serialize)]
+struct ToolView {
+    name: Value,
+    title: Value,
+    description: Value,
 }
 
 pub async fn state(State(haven): Shared) -> Json<StateView> {
@@ -77,12 +96,22 @@ pub async fn state(State(haven): Shared) -> Json<StateView> {
         has_browser: haven.browser.is_some(),
         keys: registry.keys.iter().map(keys::view).collect(),
         notify: registry.notify.as_ref().and_then(|target| target.host_str().map(str::to_owned)),
-        servers: registry.servers.values().map(|server| view(server, status.get(&server.spec.name))).collect(),
+        servers: registry.servers.values().map(|server| view(&haven, server, status.get(&server.spec.name))).collect(),
     })
 }
 
-fn view(server: &Server, status: Option<&runner::Status>) -> ServerView {
+fn view(haven: &Haven, server: &Server, status: Option<&runner::Status>) -> ServerView {
+    let definitions = server.live.definitions.load();
+    let tool = |tool: &Value| ToolView {
+        name: tool["name"].clone(),
+        title: tool["title"].clone(),
+        description: tool["description"].clone(),
+    };
+    let name = &server.spec.name;
     ServerView {
+        tools: definitions.latest.iter().map(tool).collect(),
+        guard: server.spec.guard,
+        changes: definitions.changes.clone(),
         name: server.spec.name.clone(),
         enabled: server.spec.enabled,
         transport: without_secrets(&server.spec.transport),
@@ -93,7 +122,7 @@ fn view(server: &Server, status: Option<&runner::Status>) -> ServerView {
         login_page: status.and_then(|status| status.login.clone()),
         processes: status.map(|status| status.processes),
         stats: server.live.stats.summary(),
-        failures: server.live.failures.latest(),
+        failures: haven.activity.latest(FAILURES, |entry| entry.server == *name && entry.outcome == Outcome::Failed),
     }
 }
 
@@ -143,8 +172,8 @@ pub async fn add(State(haven): Shared, Json(drafts): Json<Vec<Draft>>) -> Answer
                     ));
                 }
                 check_headers(&draft.transport)?;
-                let hidden_tools = BTreeSet::new();
-                registry.put(ServerSpec { name: name.clone(), enabled: true, hidden_tools, transport: draft.transport });
+                let (hidden_tools, guard) = (BTreeSet::new(), false);
+                registry.put(ServerSpec { name: name.clone(), enabled: true, hidden_tools, guard, transport: draft.transport });
                 names.push(name);
             }
             Ok(names)
@@ -182,6 +211,7 @@ pub struct Edit {
     name: Option<String>,
     enabled: Option<bool>,
     hidden_tools: Option<BTreeSet<String>>,
+    guard: Option<bool>,
     transport: Option<TransportEdit>,
 }
 
@@ -202,6 +232,7 @@ pub async fn edit(State(haven): Shared, Path(name): Path<String>, Json(edit): Js
             let mut spec = old.spec.clone();
             spec.enabled = edit.enabled.unwrap_or(spec.enabled);
             spec.hidden_tools = edit.hidden_tools.unwrap_or(spec.hidden_tools);
+            spec.guard = edit.guard.unwrap_or(spec.guard);
             if let Some(transport) = edit.transport {
                 spec.transport = apply(transport, &old.spec.transport);
                 check_headers(&spec.transport)?;
@@ -302,9 +333,40 @@ fn runner_problem(error: &anyhow::Error) -> ApiError {
     ApiError::Upstream("The runner does not answer. Check that its container is running.".into())
 }
 
+/// The person has looked at what a server changed, and is fine with it.
+pub async fn accept_tools(State(haven): Shared, Path(name): Path<String>) -> Answer {
+    definitions::accept(&haven, &*haven.server(&name)?);
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Deserialize)]
+pub struct Wanted {
+    server: Option<String>,
+    key: Option<String>,
+    #[serde(default)]
+    failed: bool,
+}
+
+pub async fn activity(State(haven): Shared, Query(wanted): Query<Wanted>) -> Json<Vec<Entry>> {
+    let fits = |wanted: &Option<String>, name: &str| wanted.as_ref().is_none_or(|wanted| wanted == name);
+    Json(haven.activity.latest(ENTRIES, |entry| {
+        fits(&wanted.server, &entry.server)
+            && fits(&wanted.key, &entry.key)
+            && (!wanted.failed || entry.outcome == Outcome::Failed)
+    }))
+}
+
+pub async fn forget_activity(State(haven): Shared) -> StatusCode {
+    haven.activity.forget();
+    StatusCode::NO_CONTENT
+}
+
 /// Tells the runner about the change, then looks at the servers it concerns without making the person wait.
 async fn after_change(haven: Arc<Haven>, names: Vec<String>) {
     sync_runner(&haven).await;
+    // Which servers a client sees may have changed as well.
+    haven.tools_changed();
+    definitions::save_later(&haven);
     let servers = names.iter().filter_map(|name| haven.server(name).ok()).filter(|server| server.spec.enabled).collect();
     check_later(&haven, servers);
 }
@@ -331,6 +393,8 @@ pub async fn look_after(haven: Arc<Haven>) {
     loop {
         turns.tick().await;
         let runner_is_back = sync_runner(&haven).await;
+        activity::save(&haven).await;
+        gateway::forget_quiet(&haven).await;
         if second_look.as_ref().is_some_and(|look| !look.is_finished()) {
             continue;
         }

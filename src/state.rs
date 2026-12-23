@@ -2,7 +2,7 @@ use std::{
     collections::BTreeMap,
     mem,
     sync::{
-        Arc,
+        Arc, PoisonError,
         atomic::{AtomicBool, Ordering},
     },
 };
@@ -11,18 +11,21 @@ use anyhow::Context;
 use arc_swap::{ArcSwap, Guard};
 use reqwest::redirect;
 use tokio::{
-    sync::{Mutex, MutexGuard},
+    sync::{Mutex, MutexGuard, watch},
     task,
 };
 use url::Url;
 
 use crate::{
+    activity::Activity,
     admin::Sessions,
     browser::BrowserClient,
     config::ServeConfig,
+    definitions,
     error::ApiError,
+    gateway,
     oauth::{Credentials, PendingLogins},
-    registry::{Registry, Server, Store},
+    registry::{Registry, Server, Store, Vault},
     runner::{self, RunnerClient},
 };
 
@@ -36,6 +39,14 @@ pub struct Haven {
     pub logins: PendingLogins,
     registry: ArcSwap<Registry>,
     store: Arc<Mutex<Store>>,
+    pub vault: Arc<Vault>,
+    pub activity: Activity,
+    /// Clients of the address that stands for all servers.
+    pub clients: gateway::Clients,
+    /// Rings when any server's tools have changed.
+    tools_news: watch::Sender<()>,
+    /// Held while the tool definitions are written.
+    definitions_turn: std::sync::Mutex<()>,
     runner_online: AtomicBool,
     /// What the runner last said about the local servers.
     local_status: ArcSwap<BTreeMap<String, runner::Status>>,
@@ -43,7 +54,8 @@ pub struct Haven {
 
 impl Haven {
     pub fn open(config: ServeConfig) -> anyhow::Result<Arc<Self>> {
-        let (store, registry) = Store::open(&config.data_dir, &config.secret)?;
+        let vault = Arc::new(Vault::open(&config.data_dir, &config.secret)?);
+        let (store, registry) = Store::open(Arc::clone(&vault))?;
         let http = reqwest::Client::builder()
             .user_agent(concat!("mcphaven/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(std::time::Duration::from_secs(10))
@@ -53,7 +65,12 @@ impl Haven {
             .build()?;
         let runner = config.runner_url.clone().zip(config.runner_token.clone());
         let browser = config.browser_url.clone().zip(config.browser_token.clone());
-        Ok(Arc::new(Self {
+        let haven = Arc::new(Self {
+            activity: Activity::load(&vault),
+            vault,
+            clients: gateway::Clients::default(),
+            tools_news: watch::Sender::default(),
+            definitions_turn: std::sync::Mutex::default(),
             runner: runner.map(|(url, token)| RunnerClient::new(url, &token, http.clone())).transpose()?,
             browser: browser.map(|(url, token)| BrowserClient::new(url, token, http.clone())),
             sessions: Sessions::new(&config),
@@ -64,7 +81,9 @@ impl Haven {
             local_status: ArcSwap::default(),
             http,
             config,
-        }))
+        });
+        definitions::load(&haven);
+        Ok(haven)
     }
 
     pub fn registry(&self) -> Guard<Arc<Registry>> {
@@ -79,6 +98,24 @@ impl Haven {
     /// Address of every server, up to its name.
     pub fn endpoint(&self) -> Url {
         self.config.public_url.join("mcp/").expect("a fixed path joins any address")
+    }
+
+    /// Where the dashboard shows a server.
+    pub fn page_of(&self, server: &str) -> Url {
+        self.config.public_url.join(&format!("#/server/{server}")).expect("a name is a valid fragment")
+    }
+
+    /// Tells the clients of all servers that their list of tools is out of date.
+    pub fn tools_changed(&self) {
+        self.tools_news.send_replace(());
+    }
+
+    pub fn tools_news(&self) -> watch::Receiver<()> {
+        self.tools_news.subscribe()
+    }
+
+    pub fn definitions_turn(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.definitions_turn.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
     /// The whole state for safekeeping, encrypted like the file on disk.

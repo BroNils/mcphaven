@@ -17,6 +17,9 @@ pub struct ServerSpec {
     /// Tools the person does not want clients to see.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub hidden_tools: BTreeSet<String>,
+    /// Whether new and changed tools stay hidden until the person has agreed to them.
+    #[serde(default)]
+    pub guard: bool,
     #[serde(flatten)]
     pub transport: Transport,
 }
@@ -85,6 +88,9 @@ pub fn new_home() -> String {
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Snapshot {
+    /// Of the format. Files without one are from before 1.0.
+    #[serde(default)]
+    pub version: u32,
     #[serde(default)]
     pub keys: BTreeMap<String, Key>,
     /// The only key there was in version 0.1. Read, never written.

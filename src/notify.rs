@@ -27,10 +27,14 @@ pub fn login_ended(haven: &Arc<Haven>, server: &Server) {
     let is_news = reported.load(Ordering::Relaxed) + SILENCE < util::now();
     if !server.live.set_needs_login(true) && had_worked && is_news {
         reported.store(util::now(), Ordering::Relaxed);
-        let address = haven.config.public_url.join(&format!("#/server/{}", server.spec.name));
-        let address = address.map(String::from).unwrap_or_default();
-        send_later(haven, format!("“{}” needs a new login: {address}", server.spec.name));
+        send_later(haven, format!("“{}” needs a new login: {}", server.spec.name, haven.page_of(&server.spec.name)));
     }
+}
+
+/// New or changed tools are kept back until the person has looked at them.
+pub fn tools_wait(haven: &Arc<Haven>, server: &Server) {
+    let page = haven.page_of(&server.spec.name);
+    send_later(haven, format!("“{}” has new or changed tools. They stay hidden until you agree: {page}", server.spec.name));
 }
 
 /// Counts failed checks in a row, and reports when it is time to worry and when the worry is over.

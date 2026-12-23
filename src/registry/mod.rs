@@ -3,10 +3,12 @@
 mod model;
 mod server;
 mod store;
+mod vault;
 
 pub use model::{Key, OAuthClient, ServerSpec, Transport, new_home, slug};
 pub use server::{Live, Server};
 pub use store::Store;
+pub use vault::Vault;
 
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -14,6 +16,9 @@ use url::Url;
 
 use crate::util;
 use model::{SavedServer, Snapshot};
+
+/// Raised when an older gateway could not understand the file any more.
+const VERSION: u32 = 1;
 
 /// An immutable view of the configuration. Requests read it without locks; changes build a new one and swap it in.
 #[derive(Clone)]
@@ -91,7 +96,7 @@ impl Registry {
             spec: server.spec.clone(),
             credentials: server.live.credentials.load().as_deref().cloned(),
         });
-        Snapshot { keys: self.keys.clone(), key: None, notify: self.notify.clone(), servers: servers.collect() }
+        Snapshot { version: VERSION, keys: self.keys.clone(), key: None, notify: self.notify.clone(), servers: servers.collect() }
     }
 }
 

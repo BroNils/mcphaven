@@ -15,10 +15,13 @@ use bytes::Bytes;
 use url::Url;
 
 use super::{
-    headers,
+    events, headers, merged,
+    message::Message,
+    tap::Witness,
     tools::{self, Verdict},
 };
 use crate::{
+    activity::{Outcome, Request},
     notify, oauth,
     registry::{Server, Transport},
     state::Haven,
@@ -40,7 +43,7 @@ pub async fn handle(
     serve(&haven, &key, &name, method, &request_headers, request_body).await
 }
 
-/// `/mcp/<server>` with the key in a header. Without that header the last part is the key itself, and asks for the list.
+/// `/mcp/<server>` with the key in a header. Without that header the last part is the key itself, and stands for all servers.
 pub async fn handle_short(
     State(haven): State<Arc<Haven>>,
     Path(name): Path<String>,
@@ -50,9 +53,32 @@ pub async fn handle_short(
 ) -> Response {
     match headers::presented_key(&request_headers) {
         Some(key) => serve(&haven, key, &name, method, &request_headers, request_body).await,
-        None if method == Method::GET => super::list::answer(&haven, &name),
+        None => all_servers(&haven, &name, method, &request_headers, request_body).await,
+    }
+}
+
+/// `/mcp` with the key in a header.
+pub async fn handle_all(
+    State(haven): State<Arc<Haven>>,
+    method: Method,
+    request_headers: HeaderMap,
+    request_body: Body,
+) -> Response {
+    match headers::presented_key(&request_headers) {
+        Some(key) => all_servers(&haven, key, method, &request_headers, request_body).await,
         None => StatusCode::NOT_FOUND.into_response(),
     }
+}
+
+async fn all_servers(haven: &Arc<Haven>, key: &str, method: Method, request_headers: &HeaderMap, request_body: Body) -> Response {
+    // Clients of the protocol say that they want events. Anyone else who asks gets the list for a configuration file.
+    let wants_events = |headers: &HeaderMap| {
+        headers.get(header::ACCEPT).and_then(|kinds| kinds.to_str().ok()).is_some_and(|kinds| kinds.contains("text/event-stream"))
+    };
+    if method == Method::GET && !wants_events(request_headers) {
+        return super::list::answer(haven, key);
+    }
+    merged::serve(haven, key, method, request_headers, request_body).await
 }
 
 async fn serve(
@@ -91,43 +117,80 @@ async fn serve(
         Verdict::Pass | Verdict::Filter => {}
     }
     let filters = matches!(verdict, Verdict::Filter);
-    if filters {
+    let message = if method == Method::POST { Message::read(&request_body) } else { Message::default() };
+    let is_action = message.is_action();
+    let request = Request { key: key_name, server: name.to_owned(), what: message.what() };
+    if filters || is_action {
         // Compressed answers could not be read.
         request_headers.remove(header::ACCEPT_ENCODING);
     }
 
     let started = Instant::now();
-    let answer = forward(haven, &server, method, request_headers, request_body).await;
+    let answer = forward(haven, &server, method, request_headers, request_body.clone()).await;
+    let answer = settle(haven, &server, answer).await;
     let elapsed = started.elapsed();
-    let answer = match answer {
-        // The runner explains itself in words, which are worth more than the status.
-        Ok(answer) if answer.status().is_server_error() && matches!(server.spec.transport, Transport::Local { .. }) => {
-            let words = util::read_at_most(answer, LONGEST_EXPLANATION).await;
-            words.and_then(|words| Err(anyhow::anyhow!("{}", String::from_utf8_lossy(&words))))
-        }
-        answer => answer,
-    };
     let problem = match &answer {
-        Ok(answer) if answer.status() == StatusCode::UNAUTHORIZED => Some("needs a login".to_owned()),
         Ok(answer) if answer.status().is_server_error() => Some(format!("the server answered {}", answer.status())),
         Ok(_) => None,
-        Err(error) => Some(format!("{error:#}")),
+        Err(reason) => Some(reason.clone()),
     };
     server.live.stats.record(elapsed, problem.is_none());
     if let Some(problem) = problem {
         tracing::warn!(server = name, "{problem}");
-        server.live.failures.record(&key_name, problem, elapsed);
+        haven.activity.record(request, elapsed, Outcome::Failed, Some(problem));
+    } else if let Ok(answer) = answer.as_ref()
+        && is_action
+        && !answer.status().is_success()
+    {
+        haven.activity.record(request, elapsed, Outcome::Failed, Some(format!("the server answered {}", answer.status())));
+    } else if is_action && let Ok(answer) = answer {
+        return relay_call(haven, &server, request, started, answer, ());
     }
-
     match answer {
-        Ok(answer) if answer.status() == StatusCode::UNAUTHORIZED => {
-            // Passing on the 401 would make the client start a login of its own.
-            let text = format!("mcphaven: “{name}” needs a login. Open {} and connect it.\n", haven.config.public_url);
-            (StatusCode::BAD_GATEWAY, text).into_response()
+        Ok(answer) => {
+            let filtered = filters.then(|| Arc::clone(&server));
+            relay(answer, |answer| match filtered {
+                Some(server) => {
+                    let is_stream = events::is_event_stream(answer.headers());
+                    Body::from_stream(tools::filter(&server, answer, is_stream))
+                }
+                None => Body::from_stream(answer.bytes_stream()),
+            })
         }
-        Ok(answer) => relay(answer, filters.then_some(&server)),
-        Err(error) => (StatusCode::BAD_GATEWAY, format!("mcphaven: “{name}” does not work: {error:#}\n")).into_response(),
+        Err(reason) => (StatusCode::BAD_GATEWAY, format!("mcphaven: “{name}” does not work: {reason}\n")).into_response(),
     }
+}
+
+/// Turns an answer that is no use to a client into words that are.
+pub(super) async fn settle(
+    haven: &Haven,
+    server: &Server,
+    answer: anyhow::Result<reqwest::Response>,
+) -> Result<reqwest::Response, String> {
+    let answer = answer.map_err(|error| format!("{error:#}"))?;
+    if answer.status() == StatusCode::UNAUTHORIZED {
+        // Passing on the 401 would make the client start a login of its own.
+        return Err(format!("it needs a login. Open {} and connect it", haven.page_of(&server.spec.name)));
+    }
+    // The runner explains itself in words, which are worth more than the status.
+    if answer.status().is_server_error() && matches!(server.spec.transport, Transport::Local { .. }) {
+        let words = util::read_at_most(answer, LONGEST_EXPLANATION).await;
+        return Err(words.map_or_else(|error| format!("{error:#}"), |words| String::from_utf8_lossy(&words).into_owned()));
+    }
+    Ok(answer)
+}
+
+/// Passes the answer to an action on, and writes down how it ended.
+pub(super) fn relay_call(
+    haven: &Arc<Haven>,
+    server: &Arc<Server>,
+    request: Request,
+    started: Instant,
+    answer: reqwest::Response,
+    held: impl Send + 'static,
+) -> Response {
+    let witness = Witness::new(haven, server, request, started, events::is_event_stream(answer.headers()));
+    relay(answer, |answer| Body::from_stream(witness.watch(answer.bytes_stream(), held)))
 }
 
 /// Where a request goes and what identifies the gateway there.
@@ -213,25 +276,18 @@ fn explain(error: &reqwest::Error) -> anyhow::Error {
     anyhow::anyhow!("{step} {host}: {cause}")
 }
 
-/// Passes an answer on, without the tools that are hidden at the given server.
-fn relay(answer: reqwest::Response, filtered: Option<&Arc<Server>>) -> Response {
+fn relay(answer: reqwest::Response, body: impl FnOnce(reqwest::Response) -> Body) -> Response {
     let mut response = Response::new(Body::empty());
     *response.status_mut() = answer.status();
     *response.headers_mut() = headers::from_server(answer.headers());
     response.headers_mut().insert(ACCEL_BUFFERING, HeaderValue::from_static("no"));
-    *response.body_mut() = match filtered {
-        Some(server) => {
-            response.headers_mut().remove(header::CONTENT_LENGTH);
-            let kind = answer.headers().get(header::CONTENT_TYPE).and_then(|kind| kind.to_str().ok());
-            let is_stream = kind.is_some_and(|kind| kind.starts_with("text/event-stream"));
-            Body::from_stream(tools::filter(server, answer, is_stream))
-        }
-        None => Body::from_stream(answer.bytes_stream()),
-    };
+    // The body may become shorter on the way.
+    response.headers_mut().remove(header::CONTENT_LENGTH);
+    *response.body_mut() = body(answer);
     response
 }
 
 /// Browsers send `Origin`; MCP clients do not. A foreign page must not reach a server through the person's browser.
-fn origin_allowed(headers: &HeaderMap, public_url: &Url) -> bool {
+pub(super) fn origin_allowed(headers: &HeaderMap, public_url: &Url) -> bool {
     headers.get(header::ORIGIN).is_none_or(|origin| origin.as_bytes() == public_url.origin().ascii_serialization().as_bytes())
 }

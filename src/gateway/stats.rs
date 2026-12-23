@@ -49,6 +49,11 @@ impl Stats {
         self.buckets[bucket(elapsed)].fetch_add(1, Ordering::Relaxed);
     }
 
+    /// A request that was answered, but with an error in the answer.
+    pub fn failed(&self) {
+        self.failures.fetch_add(1, Ordering::Relaxed);
+    }
+
     pub fn summary(&self) -> Summary {
         let last_used = self.last_used.load(Ordering::Relaxed);
         Summary {

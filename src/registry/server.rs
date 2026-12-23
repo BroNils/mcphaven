@@ -3,15 +3,11 @@ use std::sync::{
     atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
 };
 
-use arc_swap::ArcSwapOption;
+use arc_swap::{ArcSwap, ArcSwapOption};
 use tokio::sync::Mutex;
 
 use super::{ServerSpec, Transport};
-use crate::{
-    gateway::{Failures, Stats},
-    oauth::Credentials,
-    probe::Probe,
-};
+use crate::{definitions::Definitions, gateway::Stats, oauth::Credentials, probe::Probe};
 
 pub struct Server {
     pub spec: ServerSpec,
@@ -25,10 +21,10 @@ pub struct Live {
     /// Held while tokens are being renewed: a refresh token may work only once.
     pub renewal: Mutex<()>,
     pub stats: Stats,
-    pub failures: Failures,
     /// How many checks in a row have failed.
     pub failed_checks: AtomicU32,
     pub probe: ArcSwapOption<Probe>,
+    pub definitions: ArcSwap<Definitions>,
     needs_login: AtomicBool,
     /// When the person was last told that the login ended. Zero after a new login.
     pub login_reported: AtomicU64,
@@ -54,7 +50,9 @@ impl Server {
     pub(super) fn has_same_target(&self, spec: &ServerSpec) -> bool {
         match (&self.spec.transport, &spec.transport) {
             (Transport::Http { url: old, .. }, Transport::Http { url: new, .. }) => old == new,
-            (old, new) => old == new,
+            // The same server also in another version. What it changes then is worth knowing.
+            (Transport::Local { home: old, .. }, Transport::Local { home: new, .. }) => old == new,
+            _ => false,
         }
     }
 }

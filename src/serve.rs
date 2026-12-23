@@ -9,7 +9,7 @@ use tokio::{
     signal::unix::{SignalKind, signal},
 };
 
-use crate::{admin, config::ServeConfig, gateway, oauth, state::Haven, web};
+use crate::{activity, admin, config::ServeConfig, gateway, oauth, state::Haven, web};
 
 /// How long open requests get to finish when the gateway stops. Event streams would otherwise hold it forever.
 const LAST_CALL: Duration = Duration::from_secs(5);
@@ -32,6 +32,7 @@ pub async fn run(config: ServeConfig) -> anyhow::Result<()> {
         ended = server => ended?,
         () = async { shutdown_signal().await; tokio::time::sleep(LAST_CALL).await } => {}
     }
+    activity::save(&haven).await;
     if tokio::time::timeout(LAST_RENEWAL, haven.settle()).await.is_err() {
         tracing::error!("stopping although a login is still being renewed");
     }
@@ -43,8 +44,8 @@ pub fn router(haven: Arc<Haven>) -> Router {
         .route("/mcp/{key}/{name}", any(gateway::handle))
         .route("/mcp/{key}", any(gateway::handle_short))
         .route("/mcp/{key}/", any(gateway::handle_short))
-        .route("/mcp/", get(gateway::list))
-        .route("/mcp", get(gateway::list))
+        .route("/mcp/", any(gateway::handle_all))
+        .route("/mcp", any(gateway::handle_all))
         .route("/oauth/callback", get(oauth::callback))
         .route("/oauth/client.json", get(oauth::client_metadata))
         .route("/healthz", get(async || "ok"))

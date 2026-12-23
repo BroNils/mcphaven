@@ -1,25 +1,16 @@
-use std::{collections::BTreeMap, sync::Arc};
+use std::collections::BTreeMap;
 
 use axum::{
     Json,
-    extract::State,
-    http::{HeaderMap, StatusCode, header},
+    http::{StatusCode, header},
     response::{IntoResponse, Response},
 };
 use serde_json::json;
 
-use super::headers;
 use crate::state::Haven;
 
 /// All servers a key opens as an MCP configuration, the format clients read. A script that fetches it at every start
 /// needs no change when servers come and go.
-pub async fn list(State(haven): State<Arc<Haven>>, request_headers: HeaderMap) -> Response {
-    match headers::presented_key(&request_headers) {
-        Some(key) => answer(&haven, key),
-        None => StatusCode::NOT_FOUND.into_response(),
-    }
-}
-
 pub(super) fn answer(haven: &Haven, presented: &str) -> Response {
     let registry = haven.registry();
     let Some((_, key)) = registry.key(presented) else { return StatusCode::NOT_FOUND.into_response() };
