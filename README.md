@@ -14,7 +14,7 @@ mcphaven is the only one that holds the login. It renews tokens for everybody, s
 
 - **One address for everything.** Set it up once in a client. Servers you add later appear there by themselves. Every server has an address of its own as well.
 - **Servers on the internet**, with OAuth, an API key or nothing at all.
-- **Local servers** started with `npx` or `uvx`. Every client gets a process of its own, as on a laptop, so two sessions never fight over one browser or one train of thought. Processes start when somebody needs them and stop when nobody does.
+- **Local servers** started with `npx` or `uvx`. Every client gets a process of its own, as on a laptop, so two sessions never fight over one browser or one train of thought. Processes start when somebody needs them and stop when nobody does. A browser is included, for servers such as Playwright.
 - **Logins you can see.** When a local server wants you to log in, its page opens in a browser inside the dashboard, or in your own. No copying of tokens out of configuration files.
 - **An answer to “why did this not work?”** The dashboard lists what clients did and what went wrong, without keeping what they said.
 - **No surprises.** Package versions are pinned, and new releases are offered after a few days, not on the day they come out. When a server changes the description of a tool, you see the difference, and can insist on being asked first.
@@ -78,6 +78,8 @@ All of them live in `.env`. Run `docker compose up -d` after a change.
 | `MCPHAVEN_MAX_PROCESSES` | Processes of local servers at the same time. Default `12`. When all are in use, the one that has been quiet the longest makes room. |
 | `MCPHAVEN_RUNNER_MEMORY` | Memory for all local servers together. Default `1g`. Most need 50 to 100 MB for each client, those with a browser much more. |
 | `MCPHAVEN_IDLE_SECONDS` | A process stops after this long without a request. Default `1800`. |
+
+**Servers with a browser** find Chromium in the runner, without a screen. Playwright starts with an empty profile in every session, so that several clients can use it at once. To keep logins in its profile instead, give the server the variable `PLAYWRIGHT_MCP_ISOLATED=false` and let all clients share one process. `chrome-devtools-mcp` needs the argument `--isolated` for more than one client. Each browser takes 200 to 400 MB, so raise `MCPHAVEN_RUNNER_MEMORY` if several run together.
 
 **Update:** fetch `compose.yml` and `setup.sh` again as above, then run `sh setup.sh && docker compose pull && docker compose up -d --wait`. The [changelog](CHANGELOG.md) says what is new and whether there is something to do.
 

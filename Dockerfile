@@ -28,14 +28,23 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=5s CMD ["/mcphaven", "hea
 ENTRYPOINT ["/mcphaven"]
 CMD ["serve"]
 
-FROM node:26-trixie-slim AS runner
-RUN apt-get update && apt-get install --yes --no-install-recommends ca-certificates git nftables python3 && rm -rf /var/lib/apt/lists/*
+# What the runner and the browser have in common, so that Chromium is downloaded and kept once.
+FROM node:26-trixie-slim AS chromium
+RUN apt-get update && apt-get install --yes --no-install-recommends ca-certificates chromium fonts-liberation fonts-noto-core \
+  && rm -rf /var/lib/apt/lists/*
+
+FROM chromium AS runner
+RUN apt-get update && apt-get install --yes --no-install-recommends git nftables python3 && rm -rf /var/lib/apt/lists/*
 COPY --from=ghcr.io/astral-sh/uv:0.14.0 /uv /uvx /usr/local/bin/
+COPY deploy/chrome /opt/google/chrome/chrome
 COPY --from=build /src/target/release/mcphaven /usr/local/bin/mcphaven
 # Programs that want to open a browser reach the dashboard instead.
 RUN ln -s mcphaven /usr/local/bin/xdg-open && mkdir /programs
 VOLUME /programs
 ENV npm_config_update_notifier=false npm_config_fund=false npm_config_audit=false
+# Servers that use a browser take the one that is here. Every client has its own, so they must not share a profile.
+ENV PLAYWRIGHT_MCP_ISOLATED=true PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=true \
+  PUPPETEER_EXECUTABLE_PATH=/opt/google/chrome/chrome PUPPETEER_SKIP_DOWNLOAD=true
 # Root, because it gives every program a user of its own and keeps those users out of the local network. No program runs
 # as root.
 WORKDIR /programs
@@ -44,9 +53,8 @@ HEALTHCHECK --interval=30s --timeout=5s --start-period=5s CMD ["mcphaven", "heal
 ENTRYPOINT ["mcphaven"]
 CMD ["runner"]
 
-FROM debian:trixie-slim AS browser
-RUN apt-get update && apt-get install --yes --no-install-recommends ca-certificates chromium fonts-liberation fonts-noto-core \
-  && rm -rf /var/lib/apt/lists/* && useradd --create-home browser
+FROM chromium AS browser
+RUN useradd --create-home browser
 COPY --from=build /src/target/release/mcphaven /usr/local/bin/mcphaven
 USER browser
 EXPOSE 8082

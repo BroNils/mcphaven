@@ -73,6 +73,23 @@ commands="$(docker compose exec -T runner sh -c 'cat /proc/[0-9]*/cmdline 2> /de
 if grep -q 'npm exec' <<< "$commands"; then fail "npx is still there"; fi
 docker compose exec -T runner cat /sys/fs/cgroup/memory.current | awk '{ print "the runner uses " int($1 / 1048576) " MB" }'
 
+step "every client has a browser of its own"
+api "$gateway/api/servers" -d '[{"name":"pages","kind":"local","command":"npx","args":["-y","@playwright/mcp"]}]'
+wait_until_ready 3
+browse() {
+  local session; session="$(mcp https://localhost:8443/mcp/pages -d "$hello" -D - -o /dev/null | sed -n 's/^mcp-session-id: \(.*\)\r$/\1/Ip')"
+  local call='{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"%s","arguments":%s}}'
+  # shellcheck disable=SC2059
+  mcp https://localhost:8443/mcp/pages -H "mcp-session-id: $session" -d "$(printf "$call" browser_navigate "{\"url\":\"data:text/html,<title>$1</title>\"}")" > "page-$1"
+  sleep 3
+  # shellcheck disable=SC2059
+  mcp https://localhost:8443/mcp/pages -H "mcp-session-id: $session" -d "$(printf "$call" browser_evaluate '{"function":"() => document.title"}')" >> "page-$1"
+}
+browse mine & browse yours & wait
+for page in mine yours; do grep -q "Result.*\\\"$page\\\"" "page-$page" || { cat "page-$page"; fail "the browser does not show the page of its client"; }; done
+docker compose exec -T runner cat /sys/fs/cgroup/memory.current | awk '{ print "with two browsers, the runner uses " int($1 / 1048576) " MB" }'
+api "$gateway/api/servers/pages" -X DELETE
+
 step "one address has the tools of all, and streams through the proxy"
 # The first line of the stream has to arrive while it is open.
 (mcp -N --max-time 8 -H 'accept: text/event-stream' https://localhost:8443/mcp -D stream-headers || true) > stream &

@@ -9,6 +9,7 @@ What changes for people who run mcphaven. Versions follow [semantic versioning](
 ### New
 
 - **Every client has a process of its own on local servers.** Two sessions no longer share one browser or one train of thought, and servers can ask their client questions. For servers that only look things up, “shared by everyone” saves memory. `MCPHAVEN_MAX_PROCESSES` limits them.
+- **A browser for local servers.** Servers such as Playwright work without further setup, with a browser for each client.
 - **One address for everything.** `/mcp` offers the tools of all servers as `<server>__<tool>`, and tells clients when the list changes.
 - **Activity.** What clients did, how long it took and why it failed. Arguments and results are not kept.
 - **Changed tools are shown.** You see what a server changed in the description of a tool, and can have changes wait for your approval, also of what the server says about itself.

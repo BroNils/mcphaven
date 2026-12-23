@@ -330,7 +330,8 @@ fn full_command(definition: &Definition, home: &Home, open: &str) -> Command {
     // Not the runner's token. In the container, a user of its own keeps the program from looking it up elsewhere.
     let passed_on = env::vars_os().filter(|(name, _)| {
         let name = name.to_string_lossy();
-        ["PATH", "LANG"].contains(&&*name) || name.starts_with("npm_config_") || name.starts_with("UV_")
+        let for_programs = ["npm_config_", "UV_", "PLAYWRIGHT_", "PUPPETEER_"];
+        ["PATH", "LANG"].contains(&&*name) || for_programs.iter().any(|prefix| name.starts_with(prefix))
     });
     command
         .args(&definition.args)

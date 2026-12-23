@@ -1,0 +1,4 @@
+#!/bin/sh
+# Local servers that use a browser look for Chrome, and this stands in its place. There is no screen here, and Chromium's
+# own sandbox needs rights that programs do not get. The container and the program's user are what holds it.
+exec chromium --headless --no-sandbox "$@"
