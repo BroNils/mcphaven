@@ -4,7 +4,7 @@ One self-hosted address for all your MCP servers.
 
 You log in to each server once, in a dashboard. Every client – Claude Code on your laptop, a cloud session, an editor – then uses the same address and needs no login of its own.
 
-![The dashboard with a list of servers and the tools of one of them](docs/dashboard.png)
+![The dashboard: a list of servers, what waits for the owner, and the one command that connects a client](docs/dashboard.png)
 
 ## Why
 
