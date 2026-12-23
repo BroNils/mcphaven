@@ -53,9 +53,9 @@ use program::Program;
 
 /// First protocol version without a handshake. Its version strings are dates, so they compare as text.
 const HANDSHAKE_FREE: &str = "2026-07-28";
+/// How long answers may take to leave after all programs have stopped.
+const LAST_CALL: Duration = Duration::from_secs(1);
 const SESSION: HeaderName = HeaderName::from_static("mcp-session-id");
-/// A client that has been quiet for less than this is likely to go on.
-const SHORT_BREAK: Duration = Duration::from_mins(2);
 
 struct Runner {
     config: RunnerConfig,
@@ -76,8 +76,11 @@ pub async fn run(config: RunnerConfig) -> anyhow::Result<()> {
     let listener = TcpListener::bind(config.listen).await?;
     tracing::info!("runner listening on {}", config.listen);
     let (router, stop) = router(config)?;
-    axum::serve(listener, router).with_graceful_shutdown(serve::shutdown_signal()).await?;
+    let mut server = tokio::spawn(axum::serve(listener, router).with_graceful_shutdown(serve::shutdown_signal()).into_future());
+    serve::shutdown_signal().await;
+    // The programs first: clients that listen to them would otherwise keep the runner from stopping.
     stop.await;
+    let _ = time::timeout(LAST_CALL, &mut server).await;
     Ok(())
 }
 
@@ -343,16 +346,18 @@ impl Runner {
         self.programs.load().get(name).cloned().ok_or(StatusCode::NOT_FOUND)
     }
 
-    /// Makes sure that one more process fits. Many clients leave without a word, so when it gets tight, the session that
-    /// has been quiet for longest has to go. Its client begins a new one when it comes back.
+    /// Makes sure that one more process fits. Many clients leave without a word, so when it gets tight, the process that
+    /// has been quiet for longest has to go. Its client begins a new session when it comes back.
     async fn make_room(&self) -> anyhow::Result<OwnedMutexGuard<()>> {
         let turn = Arc::clone(&self.room).lock_owned().await;
         while self.running.load(Ordering::SeqCst) >= self.config.max_processes {
             let programs = self.programs.load_full();
-            let sessions = programs.values().flat_map(|program| program.idle().into_iter().map(move |idle| (program, idle)));
-            let quietest = sessions.max_by_key(|(_, (_, idle))| *idle).filter(|(_, (_, idle))| *idle >= SHORT_BREAK);
-            let Some((program, (id, _))) = quietest else { return Err(Full(self.config.max_processes).into()) };
-            program.close_session(&id).await;
+            let quiet = programs
+                .values()
+                .flat_map(|program| program.dispensable(self.config.idle).into_iter().map(move |place| (program, place)));
+            let quietest = quiet.max_by_key(|(_, (_, idle))| *idle);
+            let Some((program, (place, _))) = quietest else { return Err(Full(self.config.max_processes).into()) };
+            program.leave(&place).await;
         }
         Ok(turn)
     }

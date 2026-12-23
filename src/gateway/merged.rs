@@ -29,7 +29,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use super::proxy::{self, LARGEST_REQUEST};
 use crate::{
     activity::{Outcome, Request},
-    registry::{Key, Server},
+    registry::{Key, Server, Transport},
     state::Haven,
     upstream::{LEGACY, Session},
     util,
@@ -56,8 +56,9 @@ pub struct Clients {
     ended: Mutex<VecDeque<String>>,
 }
 
-/// With one server, once it has begun.
-type Conversation = Arc<AsyncMutex<Option<Arc<Session>>>>;
+/// With one server, once it has begun, and where that was. A server that now is somewhere else, or runs in another way,
+/// knows nothing about it.
+type Conversation = Arc<AsyncMutex<Option<(Arc<Session>, Transport)>>>;
 
 #[derive(Default)]
 struct Client {
@@ -99,13 +100,14 @@ impl Clients {
 }
 
 /// Forgets clients that have not been heard of for long, and says goodbye to their servers.
-pub async fn forget_quiet(haven: &Arc<Haven>) {
+pub fn forget_quiet(haven: &Arc<Haven>) {
     let quiet: Vec<_> = {
         let is_quiet = |client: &Client| client.last_used.load(Ordering::Relaxed) + QUIET < util::now();
         lock(&haven.clients.present).extract_if(|_, client| is_quiet(client)).map(|(_, client)| client).collect()
     };
     for client in quiet {
-        client.leave(haven).await;
+        // Not waited for: one of its servers may be out of reach.
+        client.leave(haven);
     }
 }
 
@@ -130,7 +132,7 @@ pub async fn serve(haven: &Arc<Haven>, presented: &str, method: Method, headers:
         Method::GET => return news(haven),
         Method::DELETE => {
             if let Some(client) = session.and_then(|id| haven.clients.end(&key_name, id)) {
-                client.leave(haven).await;
+                client.leave(haven);
             }
             return StatusCode::NO_CONTENT.into_response();
         }
@@ -196,7 +198,8 @@ fn instructions(haven: &Haven, key: &Key) -> String {
     let mut text = "Tools of several servers. A tool's name begins with its server's name.\n".to_owned();
     for server in open_servers(haven, key) {
         let definitions = server.live.definitions.load();
-        if let Some(instructions) = &definitions.instructions {
+        let instructions = definitions.instructions.as_ref();
+        if let Some(instructions) = instructions.filter(|text| definitions.shows_instructions(&server, text)) {
             let start: String = instructions.trim().chars().take(LONGEST_INSTRUCTIONS).collect();
             let _ = write!(text, "\n{}{SEPARATOR}*: {start}\n", server.spec.name);
         }
@@ -290,18 +293,19 @@ impl Client {
         let place = Arc::clone(lock(&self.sessions).entry(server.spec.name.clone()).or_default());
         let begin = async |old: Option<&Arc<Session>>| {
             let mut slot = place.lock().await;
-            if let Some(session) = slot.as_ref().filter(|session| old.is_none_or(|old| !Arc::ptr_eq(session, old))) {
+            let known = slot.as_ref().filter(|(_, place)| *place == server.spec.transport).map(|(session, _)| session);
+            if let Some(session) = known.filter(|session| old.is_none_or(|old| !Arc::ptr_eq(session, old))) {
                 return anyhow::Ok(Arc::clone(session));
             }
             let mut budget = LARGEST_GREETING;
             let session = Arc::new(Session::open(haven, server, &mut budget).await?);
-            *slot = Some(Arc::clone(&session));
+            *slot = Some((Arc::clone(&session), server.spec.transport.clone()));
             Ok(session)
         };
         let session = begin(None).await?;
         let answer = session.send(haven, server, message.clone()).await?;
         // The server has forgotten the conversation, and has not looked at the request. Some say so with a 400.
-        if matches!(answer.status(), StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST) && session.can_expire() {
+        if matches!(answer.status(), StatusCode::NOT_FOUND | StatusCode::BAD_REQUEST) {
             let session = begin(Some(&session)).await?;
             return session.send(haven, server, message).await;
         }
@@ -313,18 +317,23 @@ impl Client {
         let Some(name) = lock(&self.at_work).get(&id).cloned() else { return };
         let session = lock(&self.sessions).get(&name).cloned();
         if let (Some(session), Ok(server)) = (session, haven.server(&name))
-            && let Some(session) = session.lock().await.clone()
+            && let Some((session, _)) = session.lock().await.clone()
         {
             let _ = session.send(haven, &server, message).await;
         }
     }
 
-    async fn leave(&self, haven: &Arc<Haven>) {
-        let sessions: Vec<_> = lock(&self.sessions).drain().collect();
-        for (name, session) in sessions {
-            if let (Some(session), Ok(server)) = (session.lock().await.take(), haven.server(&name)) {
-                session.close(haven, &server).await;
-            }
+    /// Says goodbye to its servers, in tasks of their own.
+    fn leave(&self, haven: &Arc<Haven>) {
+        for (name, session) in lock(&self.sessions).drain() {
+            let haven = Arc::clone(haven);
+            tokio::spawn(async move {
+                if let (Some((session, place)), Ok(server)) = (session.lock().await.take(), haven.server(&name))
+                    && place == server.spec.transport
+                {
+                    session.close(&haven, &server).await;
+                }
+            });
         }
     }
 }

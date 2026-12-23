@@ -4,7 +4,7 @@ use axum::http::{HeaderMap, header};
 
 pub fn is_event_stream(headers: &HeaderMap) -> bool {
     let kind = headers.get(header::CONTENT_TYPE).and_then(|kind| kind.to_str().ok());
-    kind.is_some_and(|kind| kind.starts_with("text/event-stream"))
+    kind.is_some_and(|kind| kind.split(';').next().is_some_and(|kind| kind.trim().eq_ignore_ascii_case("text/event-stream")))
 }
 
 /// Where the first event ends: after an empty line.
@@ -17,6 +17,13 @@ pub fn end(buffer: &[u8]) -> Option<usize> {
         start = end + 1;
     }
     None
+}
+
+/// Whether others could divide this into other lines than `lines` does. The format has more ways to end a line than anyone
+/// uses, and allows a mark at the very beginning.
+pub fn is_ambiguous(event: &[u8]) -> bool {
+    let is_lone = |(at, byte): (usize, &u8)| *byte == b'\r' && event.get(at + 1) != Some(&b'\n');
+    event.starts_with(b"\xef\xbb\xbf") || event.iter().enumerate().any(is_lone)
 }
 
 pub fn lines(event: &[u8]) -> impl Iterator<Item = &[u8]> {

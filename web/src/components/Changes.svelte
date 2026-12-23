@@ -10,9 +10,12 @@
   /** Everything but the description, which is shown on its own because that is what models read. */
   const rest = ({ name: _, description: __, ...rest }: Definition) => JSON.stringify(rest, null, 2);
 
+  /** A name is empty when it stands for the server itself. */
+  const label = (tool: string) => tool || text.introduction;
+
   async function accept() {
     busy = true;
-    await haven.act(() => api.acceptTools(name));
+    await haven.act(() => api.acceptTools(name, changes.at));
     busy = false;
   }
 </script>
@@ -24,12 +27,12 @@
 <section>
   <h2>{guard ? text.changesWait : text.changesSeen}</h2>
   <p>{guard ? text.changesWaitText : text.changesSeenText} <span class="soft">{ago(changes.at)}</span></p>
-  {#if changes.added.length}<p><strong>{text.added}:</strong> {changes.added.join(', ')}</p>{/if}
-  {#if changes.removed.length}<p><strong>{text.gone}:</strong> {changes.removed.join(', ')}</p>{/if}
+  {#if changes.added.length}<p><strong>{text.added}:</strong> {changes.added.map(label).join(', ')}</p>{/if}
+  {#if changes.removed.length}<p><strong>{text.gone}:</strong> {changes.removed.map(label).join(', ')}</p>{/if}
   {#each changes.changed as change (change.name)}
     <details>
-      <summary><code>{change.name}</code></summary>
-      <p class="text">{@render compared(change.before.description ?? '', change.after.description ?? '')}</p>
+      <summary>{#if change.name}<code>{change.name}</code>{:else}{text.introduction}{/if}</summary>
+      <p class="text">{@render compared(String(change.before.description ?? ''), String(change.after.description ?? ''))}</p>
       {#if rest(change.before) !== rest(change.after)}
         <pre>{@render compared(rest(change.before), rest(change.after))}</pre>
       {/if}

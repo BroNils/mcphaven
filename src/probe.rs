@@ -6,7 +6,13 @@ use serde::Serialize;
 use serde_json::{Value, json};
 use tokio::time;
 
-use crate::{definitions, notify, registry::Server, state::Haven, upstream::Session, util};
+use crate::{
+    definitions, notify,
+    registry::Server,
+    state::Haven,
+    upstream::{Session, UNKNOWN_METHOD},
+    util,
+};
 
 /// The first start of a local server downloads its package.
 const PATIENCE: Duration = Duration::from_secs(90);
@@ -66,12 +72,17 @@ async fn list_tools(
     session: &Session,
     budget: &mut usize,
 ) -> anyhow::Result<Vec<Value>> {
+    let has_tools = session.about["capabilities"]["tools"].is_object();
     let mut tools = Vec::new();
     let mut cursor = Value::Null;
     for _ in 0..MOST_PAGES {
         let page = if cursor.is_null() { json!({}) } else { json!({ "cursor": cursor }) };
-        // A server without tools may not know the method.
-        let Ok(mut page) = session.ask(haven, server, "tools/list", page, budget).await? else { break };
+        let mut page = match session.ask(haven, server, "tools/list", page, budget).await? {
+            Ok(page) => page,
+            // A server without tools may not know the method. Anything else is trouble, and must not look like no tools.
+            Err(refusal) if refusal.code == Some(UNKNOWN_METHOD) || !has_tools => break,
+            Err(refusal) => anyhow::bail!("it does not list its tools: {}", refusal.reason),
+        };
         let Value::Array(more) = page["tools"].take() else { anyhow::bail!("the tool list is malformed") };
         tools.extend(more.into_iter().filter(|tool| tool["name"].is_string()));
         cursor = page["nextCursor"].take();

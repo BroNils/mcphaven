@@ -116,7 +116,11 @@ jobs:
           IMAGE: ghcr.io/bronils/${{ matrix.name }}
         run: |
           version="${GITHUB_REF_NAME#v}"
-          if [ "$GITHUB_REF_TYPE" = tag ]; then tags="$version ${version%.*} ${version%%.*} latest"; else tags="edge"; fi
+          case "$GITHUB_REF_TYPE $version" in
+            "tag "*-*) tags="$version" ;; # A version for testing, which nobody should get by accident.
+            "tag "*) tags="$version ${version%.*} ${version%%.*} latest" ;;
+            *) tags="edge" ;;
+          esac
           set --
           for tag in $tags "$GITHUB_SHA"; do set -- "$@" --tag "$IMAGE:$tag"; done
           docker buildx imagetools create "$@" "$IMAGE:$GITHUB_SHA-amd64" "$IMAGE:$GITHUB_SHA-arm64"
@@ -142,5 +146,6 @@ jobs:
         run: |
           awk -v version="${GITHUB_REF_NAME#v}" '/^## /{ on = $2 == version; next } on' CHANGELOG.md > notes.md
           [ -s notes.md ]
-          gh release create "$GITHUB_REF_NAME" --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md \
+          case "$GITHUB_REF_NAME" in *-*) kind=--prerelease ;; *) kind=--latest ;; esac
+          gh release create "$GITHUB_REF_NAME" "$kind" --verify-tag --title "$GITHUB_REF_NAME" --notes-file notes.md \
             deploy/compose.yml deploy/setup.sh

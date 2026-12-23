@@ -75,10 +75,14 @@ pub struct Backup {
     file: String,
     /// `MCPHAVEN_SECRET` of the gateway that wrote it, if that was another one.
     secret: Option<String>,
+    /// Of this gateway.
+    password: String,
 }
 
-/// Replaces everything with what is in a backup. Logins that work now are kept.
+/// Replaces everything with what is in a backup. Logins that work now are kept, and so is who may sign in. The password is
+/// asked once more, because a backup could bring other keys and passkeys along.
 pub async fn restore(State(haven): Shared, Json(backup): Json<Backup>) -> Result<StatusCode, ApiError> {
+    haven.sessions.check_password(&haven, &backup.password).await?;
     let secret = backup.secret.filter(|secret| !secret.is_empty());
     let sealed = STANDARD.decode(backup.file).map_err(|_| ApiError::Invalid("This file is damaged.".into()))?;
     let restored = Store::open_backup(&sealed, secret.as_deref().unwrap_or(&haven.config.secret));
@@ -89,6 +93,7 @@ pub async fn restore(State(haven): Shared, Json(backup): Json<Backup>) -> Result
     haven
         .update(|registry| {
             restored.keep_logins_of(registry);
+            restored.keep_owner_of(registry);
             *registry = restored;
             Ok(())
         })

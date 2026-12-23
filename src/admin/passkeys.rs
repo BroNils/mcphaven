@@ -1,7 +1,7 @@
 //! Signing in with a fingerprint, a face or a security key instead of a password.
 
 use std::{
-    collections::HashMap,
+    collections::VecDeque,
     sync::{Arc, Mutex, PoisonError},
 };
 
@@ -27,13 +27,15 @@ use crate::{error::ApiError, registry::slug, state::Haven, util};
 type Shared = State<Arc<Haven>>;
 
 const PATIENCE: u64 = 5 * 60;
-/// Anyone can begin to sign in, so what is remembered about it has a limit.
-const MOST_PENDING: usize = 200;
+/// Anyone can begin to sign in, so what is remembered about it has a limit. Beyond that the oldest is forgotten: refusing
+/// would let strangers lock the owner out.
+const MOST_PENDING: usize = 5000;
 
 pub struct Passkeys {
     /// Missing when browsers would not allow passkeys at this address: they want a name, and HTTPS.
     ceremony: Option<Webauthn>,
-    pending: Mutex<HashMap<String, (u64, Pending)>>,
+    /// By an id that only the browser knows, oldest first, with the time until which it is good.
+    pending: Mutex<VecDeque<(String, u64, Pending)>>,
 }
 
 enum Pending {
@@ -60,21 +62,21 @@ impl Passkeys {
         self.ceremony.as_ref().ok_or_else(|| ApiError::Invalid(problem.into()))
     }
 
-    fn remember(&self, pending: Pending) -> Result<String, ApiError> {
+    fn remember(&self, pending: Pending) -> String {
         let mut all = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
-        all.retain(|_, (until, _)| *until > util::now());
-        if all.len() >= MOST_PENDING {
-            return Err(ApiError::TooManyAttempts);
+        while all.len() >= MOST_PENDING || all.front().is_some_and(|(_, until, _)| *until <= util::now()) {
+            all.pop_front();
         }
         let id = util::random_token::<24>();
-        all.insert(id.clone(), (util::now() + PATIENCE, pending));
-        Ok(id)
+        all.push_back((id.clone(), util::now() + PATIENCE, pending));
+        id
     }
 
     /// Every challenge can be answered once.
     fn take(&self, id: &str) -> Result<Pending, ApiError> {
-        let found = self.pending.lock().unwrap_or_else(PoisonError::into_inner).remove(id);
-        let (_, pending) = found.filter(|(until, _)| *until > util::now()).ok_or_else(refused)?;
+        let mut all = self.pending.lock().unwrap_or_else(PoisonError::into_inner);
+        let found = all.iter().position(|(known, ..)| known == id).and_then(|place| all.remove(place));
+        let (.., pending) = found.filter(|(_, until, _)| *until > util::now()).ok_or_else(refused)?;
         Ok(pending)
     }
 }
@@ -113,7 +115,7 @@ pub async fn begin(
     // There is one owner, who needs no name.
     let started = haven.passkeys.ceremony()?.start_passkey_registration(Uuid::from_u128(1), "mcphaven", "mcphaven", Some(known));
     let (options, state) = started.map_err(|error| ApiError::Internal(error.into()))?;
-    Ok(Json(Challenge { id: haven.passkeys.remember(Pending::New(state))?, options }))
+    Ok(Json(Challenge { id: haven.passkeys.remember(Pending::New(state)), options }))
 }
 
 pub async fn add(State(haven): Shared, Json(answer): Json<Answer<RegisterPublicKeyCredential>>) -> Result<StatusCode, ApiError> {
@@ -153,7 +155,7 @@ pub async fn begin_sign_in(State(haven): Shared) -> Result<Json<Challenge<Reques
     }
     let started = haven.passkeys.ceremony()?.start_passkey_authentication(&passkeys);
     let (options, state) = started.map_err(|error| ApiError::Internal(error.into()))?;
-    Ok(Json(Challenge { id: haven.passkeys.remember(Pending::SignIn(state))?, options }))
+    Ok(Json(Challenge { id: haven.passkeys.remember(Pending::SignIn(state)), options }))
 }
 
 pub async fn sign_in(State(haven): Shared, Json(answer): Json<Answer<PublicKeyCredential>>) -> Result<Response, ApiError> {

@@ -1,6 +1,6 @@
 //! The gateway as a client: how it talks to a server when no client's request is passed on as it is.
 
-use std::sync::Arc;
+use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
 use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, header};
@@ -18,6 +18,18 @@ use crate::{
 pub const LEGACY: &str = "2025-11-25";
 const MODERN: &str = "2026-07-28";
 const SESSION: HeaderName = HeaderName::from_static("mcp-session-id");
+
+/// How a server says that it does not know a method.
+pub const UNKNOWN_METHOD: i64 = -32601;
+/// How long a server may take to hear that nobody is listening any more.
+const GOODBYE: Duration = Duration::from_secs(5);
+
+/// An error that the server itself reported.
+pub struct Refusal {
+    /// Of JSON-RPC.
+    pub code: Option<i64>,
+    pub reason: String,
+}
 
 /// A conversation with one server, in whichever version of the protocol it speaks.
 pub struct Session {
@@ -51,13 +63,13 @@ impl Session {
                     "io.modelcontextprotocol/clientCapabilities": {},
                 }));
                 let about = session.ask_first(haven, server, "server/discover", json!({}), budget).await?;
-                session.about = about.map_err(|_| anyhow::anyhow!(refusal))?;
+                session.about = about.map_err(|_| anyhow::anyhow!(refusal.reason))?;
             }
         }
         Ok(session)
     }
 
-    /// Returns the result, or the server's own error message as the inner `Err`.
+    /// Returns the result, or the server's own error as the inner `Err`.
     pub async fn ask(
         &self,
         haven: &Arc<Haven>,
@@ -65,7 +77,7 @@ impl Session {
         method: &str,
         params: Value,
         budget: &mut usize,
-    ) -> anyhow::Result<Result<Value, String>> {
+    ) -> anyhow::Result<Result<Value, Refusal>> {
         let question = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
         understand(server, self.send(haven, server, question).await?, budget).await
     }
@@ -78,7 +90,7 @@ impl Session {
         method: &str,
         params: Value,
         budget: &mut usize,
-    ) -> anyhow::Result<Result<Value, String>> {
+    ) -> anyhow::Result<Result<Value, Refusal>> {
         let question = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
         let answer = self.send(haven, server, question).await?;
         if let Some(id) = answer.headers().get(SESSION) {
@@ -112,12 +124,13 @@ impl Session {
     /// Says goodbye, so that nothing is kept for a client that does not come back.
     pub async fn close(&self, haven: &Arc<Haven>, server: &Arc<Server>) {
         if self.can_expire() {
-            let _ = gateway::forward(haven, server, Method::DELETE, self.headers.clone(), Bytes::new()).await;
+            let goodbye = gateway::forward(haven, server, Method::DELETE, self.headers.clone(), Bytes::new());
+            let _ = tokio::time::timeout(GOODBYE, goodbye).await;
         }
     }
 }
 
-async fn understand(server: &Server, answer: reqwest::Response, budget: &mut usize) -> anyhow::Result<Result<Value, String>> {
+async fn understand(server: &Server, answer: reqwest::Response, budget: &mut usize) -> anyhow::Result<Result<Value, Refusal>> {
     let status = answer.status();
     if status == StatusCode::UNAUTHORIZED {
         bail!("a login is needed");
@@ -127,11 +140,14 @@ async fn understand(server: &Server, answer: reqwest::Response, budget: &mut usi
     }
     let mut message = match read_message(answer, budget).await {
         Ok(message) => message,
-        Err(_) if !status.is_success() => return Ok(Err(format!("the server answered {status}"))),
+        Err(_) if !status.is_success() => {
+            return Ok(Err(Refusal { code: None, reason: format!("the server answered {status}") }));
+        }
         Err(error) => return Err(error),
     };
     if message["error"].is_object() {
-        return Ok(Err(message["error"]["message"].as_str().unwrap_or("the server reported an error").to_owned()));
+        let reason = message["error"]["message"].as_str().unwrap_or("the server reported an error").to_owned();
+        return Ok(Err(Refusal { code: message["error"]["code"].as_i64(), reason }));
     }
     Ok(Ok(message["result"].take()))
 }

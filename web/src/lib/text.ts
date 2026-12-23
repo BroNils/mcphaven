@@ -96,7 +96,7 @@ const english = {
   backupFile: 'Backup file',
   backupSecret: 'MCPHAVEN_SECRET of the old gateway',
   backupSecretHint: 'Only if the backup comes from another gateway.',
-  restoreText: 'Everything here is replaced by what is in the backup. Logins that work now are kept.',
+  restoreText: 'Everything here is replaced by what is in the backup. Logins that work now are kept, and so are the password and passkeys you sign in with.',
   restoreConfirm: 'Restore it',
   restored: 'Restored. Servers may ask you to log in again.',
 
@@ -211,6 +211,7 @@ const english = {
   changesSeen: 'This server has changed its tools',
   changesSeenText: 'Clients see them already. Have a look if you did not expect it.',
   added: 'New',
+  introduction: 'What the server says about itself',
   gone: 'Gone',
   agree: 'I agree',
   seen: 'Fine',
@@ -342,7 +343,7 @@ const indonesian: typeof english = {
   backupFile: 'Berkas cadangan',
   backupSecret: 'MCPHAVEN_SECRET gateway lama',
   backupSecretHint: 'Hanya kalau cadangannya dari gateway lain.',
-  restoreText: 'Semua yang ada di sini diganti dengan isi cadangan. Login yang masih berfungsi tetap dipakai.',
+  restoreText: 'Semua yang ada di sini diganti dengan isi cadangan. Login yang masih berfungsi tetap dipakai, begitu juga sandi dan passkey-mu.',
   restoreConfirm: 'Pulihkan sekarang',
   restored: 'Sudah dipulihkan. Beberapa server mungkin meminta login ulang.',
 
@@ -457,6 +458,7 @@ const indonesian: typeof english = {
   changesSeen: 'Server ini mengubah tool-nya',
   changesSeenText: 'Klien sudah melihatnya. Periksa kalau kamu tidak menduganya.',
   added: 'Baru',
+  introduction: 'Perkenalan server ini',
   gone: 'Hilang',
   agree: 'Aku setuju',
   seen: 'Oke',

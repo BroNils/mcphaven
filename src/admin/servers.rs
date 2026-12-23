@@ -9,7 +9,7 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
 };
-use futures_util::future;
+use futures_util::{StreamExt, future, stream};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use tokio::{task::JoinHandle, time};
@@ -36,6 +36,8 @@ use crate::{
 
 /// Seconds until a server that did not work is checked again.
 const SECOND_LOOK: u64 = 5 * 60;
+/// How many local servers are looked at together.
+const LOCAL_AT_ONCE: usize = 3;
 const DAY: u64 = 24 * 60 * 60;
 /// How many failures the page of a server shows.
 const FAILURES: usize = 10;
@@ -107,7 +109,7 @@ struct ChangeView {
 impl ChangesView {
     fn of(definitions: &Definitions) -> Option<Self> {
         let Changes { at, added, removed, changed } = definitions.changes.clone()?;
-        let after = |name: &String| definitions.latest.iter().find(|tool| tool["name"] == *name).cloned().unwrap_or_default();
+        let after = |name: &String| definitions.now(name).unwrap_or_default();
         let changed = changed.into_iter().map(|(name, before)| ChangeView { after: after(&name), name, before });
         Some(Self { at, added, removed: removed.into_keys().collect(), changed: changed.collect() })
     }
@@ -242,7 +244,12 @@ pub async fn look_for_updates(State(haven): Shared) -> StatusCode {
 /// Changes to the version that was offered.
 pub async fn update(State(haven): Shared, Path(name): Path<String>) -> Answer {
     let server = haven.server(&name)?;
-    let offered = server.live.update.load_full().ok_or_else(|| ApiError::Invalid("There is no newer version.".into()))?;
+    let offered = server
+        .live
+        .update
+        .load_full()
+        .filter(|offered| offered.is_news())
+        .ok_or_else(|| ApiError::Invalid("There is no newer version.".into()))?;
     haven
         .update(|registry| {
             let mut spec = haven.server(&name)?.spec.clone();
@@ -258,7 +265,7 @@ pub async fn update(State(haven): Shared, Path(name): Path<String>) -> Answer {
 }
 
 /// All servers in the format other programs read, with their keys. Whoever leaves takes everything along. The dashboard
-/// shows these keys nowhere else, so an open browser is not enough.
+/// shows these keys nowhere else, so it asks for the password once more.
 pub async fn export(State(haven): Shared, Json(confirmed): Json<Confirmed>) -> Answer<Json<Value>> {
     haven.sessions.check_password(&haven, &confirmed.password).await?;
     let registry = haven.registry();
@@ -327,7 +334,7 @@ enum TransportEdit {
 type SecretEdits = BTreeMap<String, Option<String>>;
 
 pub async fn edit(State(haven): Shared, Path(name): Path<String>, Json(edit): Json<Edit>) -> Answer {
-    let name = haven
+    let (name, has_moved) = haven
         .update(|registry| {
             let old = registry.servers.get(&name).cloned().ok_or_else(|| ApiError::UnknownServer(name.clone()))?;
             let mut spec = old.spec.clone();
@@ -335,23 +342,29 @@ pub async fn edit(State(haven): Shared, Path(name): Path<String>, Json(edit): Js
             spec.hidden_tools = edit.hidden_tools.unwrap_or(spec.hidden_tools);
             spec.guard = edit.guard.unwrap_or(spec.guard);
             if let Some(transport) = edit.transport {
-                spec.transport = apply(transport, &old.spec.transport);
+                spec.transport = apply(transport, &old.spec.transport)?;
                 check_headers(&spec.transport)?;
             }
             if let Some(wanted) = edit.name.filter(|wanted| slug(wanted) != name) {
                 spec.name = free_name(registry, &wanted)?;
                 registry.rename(&name, &spec.name);
             }
-            let name = spec.name.clone();
+            let (name, has_moved) = (spec.name.clone(), spec.transport != old.spec.transport);
             registry.put(spec);
-            Ok(name)
+            Ok((name, has_moved))
         })
         .await?;
+    if has_moved && let Ok(server) = haven.server(&name) {
+        // What was offered may have been for another package.
+        server.live.update.store(None);
+        let haven = Arc::clone(&haven);
+        tokio::spawn(async move { packages::look_for_update(&haven, &server).await });
+    }
     after_change(haven, vec![name]).await;
     Ok(StatusCode::NO_CONTENT)
 }
 
-fn apply(edit: TransportEdit, old: &Transport) -> Transport {
+fn apply(edit: TransportEdit, old: &Transport) -> Answer<Transport> {
     let merge = |edits: SecretEdits, old: Option<&BTreeMap<String, String>>| {
         let kept = |name: &String| old.and_then(|old| old.get(name)).cloned();
         edits
@@ -366,18 +379,23 @@ fn apply(edit: TransportEdit, old: &Transport) -> Transport {
                 Transport::Http { headers, client, .. } => (Some(headers), client.as_ref()),
                 Transport::Local { .. } => (None, None),
             };
+            // The dashboard shows a key to nobody, so it must not send one to another address either.
+            let stays = matches!(old, Transport::Http { url: old, .. } if old.origin() == url.origin());
+            if let Some(name) = headers.iter().find(|(_, value)| value.is_none() && !stays).map(|(name, _)| name) {
+                return Err(ApiError::Invalid(format!("Enter “{name}” again, because the address leads somewhere else now.")));
+            }
             let client = client_id.filter(|id| !id.is_empty()).map(|id| {
                 let kept = old_client.filter(|old| old.id == id).and_then(|old| old.secret.clone());
                 OAuthClient { id, secret: client_secret.filter(|secret| !secret.is_empty()).or(kept) }
             });
-            Transport::Http { url, headers: merge(headers, old_headers), client, login }
+            Ok(Transport::Http { url, headers: merge(headers, old_headers), client, login })
         }
         TransportEdit::Local { command, args, env, shared } => {
             let (old_env, home) = match old {
                 Transport::Local { env, home, .. } => (Some(env), home.clone()),
                 Transport::Http { .. } => (None, new_home()),
             };
-            Transport::Local { command, args, env: merge(env, old_env), home, shared }
+            Ok(Transport::Local { command, args, env: merge(env, old_env), home, shared })
         }
     }
 }
@@ -434,9 +452,17 @@ fn runner_problem(error: &anyhow::Error) -> ApiError {
     ApiError::Upstream("The runner does not answer. Check that its container is running.".into())
 }
 
+#[derive(Deserialize)]
+pub struct Seen {
+    /// Which changes the person has looked at. There may be newer ones.
+    at: u64,
+}
+
 /// The person has looked at what a server changed, and is fine with it.
-pub async fn accept_tools(State(haven): Shared, Path(name): Path<String>) -> Answer {
-    definitions::accept(&haven, &*haven.server(&name)?);
+pub async fn accept_tools(State(haven): Shared, Path(name): Path<String>, Json(seen): Json<Seen>) -> Answer {
+    if !definitions::accept(&haven, &*haven.server(&name)?, seen.at) {
+        return Err(ApiError::Invalid("The server has changed something else in the meantime. Look again.".into()));
+    }
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -475,7 +501,18 @@ async fn after_change(haven: Arc<Haven>, names: Vec<String>) {
 pub fn check_later(haven: &Arc<Haven>, servers: Vec<Arc<Server>>) -> JoinHandle<()> {
     let haven = Arc::clone(haven);
     tokio::spawn(async move {
-        future::join_all(servers.iter().map(|server| probe::run(&haven, server))).await;
+        // Local servers need a process each, and there are only so many places. The others do not wait for them.
+        let is_local = |server: &Arc<Server>| matches!(server.spec.transport, Transport::Local { .. });
+        let (local, remote): (Vec<_>, Vec<_>) = servers.into_iter().partition(is_local);
+        let look = |server: Arc<Server>| {
+            let haven = Arc::clone(&haven);
+            async move { probe::run(&haven, &server).await }
+        };
+        future::join(
+            future::join_all(remote.into_iter().map(look)),
+            stream::iter(local).for_each_concurrent(LOCAL_AT_ONCE, look),
+        )
+        .await;
     })
 }
 
@@ -496,7 +533,7 @@ pub async fn look_after(haven: Arc<Haven>) {
         turns.tick().await;
         let runner_is_back = sync_runner(&haven).await;
         activity::save(&haven).await;
-        gateway::forget_quiet(&haven).await;
+        gateway::forget_quiet(&haven);
         if looked_for_updates + DAY < util::now() {
             looked_for_updates = util::now();
             let haven = Arc::clone(&haven);

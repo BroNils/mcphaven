@@ -6,15 +6,17 @@
 
   let files = $state<FileList>();
   let secret = $state('');
+  let password = $state('');
   let restored = $state(false);
   const file = $derived(files?.[0]);
 
   const restore = () =>
     haven.act(async () => {
       if (!file) return;
-      await api.restore(toBase64(new Uint8Array(await file.arrayBuffer())), secret);
+      await api.restore(toBase64(new Uint8Array(await file.arrayBuffer())), secret, password);
       files = undefined;
       secret = '';
+      password = '';
       restored = true;
     });
 </script>
@@ -35,7 +37,11 @@
         <input class="code" type="password" autocomplete="off" bind:value={secret} />
         <small>{text.backupSecretHint}</small>
       </label>
-      {#if file}
+      <label class="field">
+        <span>{text.password}</span>
+        <input type="password" autocomplete="current-password" bind:value={password} />
+      </label>
+      {#if file && password}
         <Confirm label={text.restoreBackup} explanation={text.restoreText} confirm={text.restoreConfirm} action={restore} />
       {/if}
     </div>

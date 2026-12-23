@@ -110,13 +110,12 @@ async fn serve(
         return StatusCode::PAYLOAD_TOO_LARGE.into_response();
     };
     let mut request_headers = headers::from_client(request_headers);
-    let verdict = tools::judge(&server, &method, &request_body);
-    match verdict {
+    let (request_body, filters) = match tools::judge(&server, &method, &request_body) {
         Verdict::Refuse(answer) => return Json(answer).into_response(),
         Verdict::Unreadable => return (StatusCode::BAD_REQUEST, "expected JSON").into_response(),
-        Verdict::Pass | Verdict::Filter => {}
-    }
-    let filters = matches!(verdict, Verdict::Filter);
+        Verdict::Pass => (request_body, false),
+        Verdict::Checked { request, filters } => (request, filters),
+    };
     let message = if method == Method::POST { Message::read(&request_body) } else { Message::default() };
     let is_action = message.is_action();
     let request = Request { key: key_name, server: name.to_owned(), what: message.what() };
@@ -150,10 +149,7 @@ async fn serve(
         Ok(answer) => {
             let filtered = filters.then(|| Arc::clone(&server));
             relay(answer, |answer| match filtered {
-                Some(server) => {
-                    let is_stream = events::is_event_stream(answer.headers());
-                    Body::from_stream(tools::filter(&server, answer, is_stream))
-                }
+                Some(server) => Body::from_stream(tools::filter(&server, answer)),
                 None => Body::from_stream(answer.bytes_stream()),
             })
         }

@@ -19,8 +19,14 @@ use url::Url;
 use super::{Definition, Runner, login, process::Process, shortcut::Shortcut};
 use crate::util;
 
+/// A client that has been quiet for less than this is likely to go on.
+const SHORT_BREAK: Duration = Duration::from_mins(2);
+/// A shared process has nothing to remember, so starting it again costs only time.
+const SHORT_SHARED_BREAK: Duration = Duration::from_secs(5);
 const LINES_KEPT: usize = 200;
 const LONGEST_LINE: usize = 2000;
+/// How a program says that it does not know `initialize`: an unknown method, or an unsupported version of the protocol.
+const NO_HANDSHAKE: [i64; 2] = [-32601, -32022];
 /// The first start downloads the program's package, on whatever connection there is.
 const PATIENCE: Duration = Duration::from_mins(5);
 
@@ -50,6 +56,12 @@ pub struct Program {
     login: Mutex<Option<Url>>,
     /// The program that used the same folder and user until now. It has to be gone before this one starts.
     predecessor: Mutex<Option<Arc<Self>>>,
+}
+
+/// What a process is there for.
+pub enum Place {
+    Session(String),
+    Shared,
 }
 
 /// What a client gets for its `initialize`. Without an id if the program refused.
@@ -153,8 +165,10 @@ impl Program {
             }
         };
         if !answer["result"].is_object() {
-            self.handshake_free.store(true, Ordering::Relaxed);
             process.stop().await;
+            if answer.pointer("/error/code").and_then(Value::as_i64).is_some_and(|code| NO_HANDSHAKE.contains(&code)) {
+                self.handshake_free.store(true, Ordering::Relaxed);
+            }
             return Ok(Session { id: None, params, answer });
         }
         let id = util::random_token::<24>();
@@ -261,9 +275,9 @@ impl Program {
         }
     }
 
-    /// Ends one client's process.
+    /// Ends one client's process, or clears up after one that has ended by itself.
     pub async fn close_session(&self, id: &str) -> bool {
-        let Some(process) = self.session(id) else { return false };
+        let Some(process) = lock(&self.sessions).get(id).cloned() else { return false };
         process.stop().await;
         lock(&self.sessions).remove(id);
         true
@@ -279,12 +293,20 @@ impl Program {
         future::join_all(processes.iter().map(|process| process.stop())).await;
         slot.take();
         lock(&self.sessions).clear();
+        // The next one may be another version.
+        self.handshake_free.store(false, Ordering::Relaxed);
     }
 
     /// Stops the program for good, also for requests that still hold on to it.
     pub async fn retire(&self) {
         self.retired.store(true, Ordering::SeqCst);
         self.stop().await;
+        // It may never have started, and so not have waited for the one before. They have the same user, and what is left
+        // of the last one to end is ended by user.
+        let predecessor = lock(&self.predecessor).clone();
+        if let Some(predecessor) = predecessor {
+            Box::pin(predecessor.retire()).await;
+        }
     }
 
     /// Whether it has been retired and nothing of it is running.
@@ -294,9 +316,42 @@ impl Program {
         self.retired.load(Ordering::SeqCst) && is_quiet && lock(&self.sessions).is_empty()
     }
 
-    /// Idle processes with the time since they were last used.
-    pub fn idle(&self) -> Vec<(String, Duration)> {
+    /// Processes of single clients with the time since they were last used.
+    fn idle(&self) -> Vec<(String, Duration)> {
         lock(&self.sessions).iter().map(|(id, process)| (id.clone(), process.idle_for())).collect()
+    }
+
+    /// Processes that others may take the place of, with the time since they were last used. At the latest that is so when
+    /// they would be stopped anyway.
+    pub fn dispensable(&self, limit: Duration) -> Vec<(Place, Duration)> {
+        let sessions = self.idle().into_iter().filter(|(_, idle)| *idle >= SHORT_BREAK.min(limit));
+        let mut all: Vec<_> = sessions.map(|(id, idle)| (Place::Session(id), idle)).collect();
+        // A locked slot means that the process is just being started.
+        if let Ok(slot) = self.shared.try_lock()
+            && let Some(idle) = slot.as_ref().map(|process| process.idle_for()).filter(|idle| *idle >= SHORT_SHARED_BREAK)
+        {
+            all.push((Place::Shared, idle));
+        }
+        all
+    }
+
+    pub async fn leave(&self, place: &Place) {
+        match place {
+            Place::Session(id) => {
+                self.close_session(id).await;
+            }
+            Place::Shared => {
+                self.stop_shared(SHORT_SHARED_BREAK).await;
+            }
+        }
+    }
+
+    async fn stop_shared(&self, idle: Duration) -> bool {
+        let Ok(mut slot) = self.shared.try_lock() else { return false };
+        let Some(process) = slot.as_ref().filter(|process| process.idle_for() >= idle) else { return false };
+        process.stop().await;
+        slot.take();
+        true
     }
 
     /// Stops processes nobody has used for a while, and forgets those that ended by themselves.
@@ -307,15 +362,7 @@ impl Program {
         for (id, _) in idle {
             stopped += usize::from(self.close_session(&id).await);
         }
-        // A locked slot means that the process is just being started.
-        if let Ok(mut slot) = self.shared.try_lock()
-            && let Some(process) = slot.as_ref().filter(|process| process.idle_for() >= limit)
-        {
-            process.stop().await;
-            slot.take();
-            stopped += 1;
-        }
-        stopped
+        stopped + usize::from(self.stop_shared(limit).await)
     }
 }
 

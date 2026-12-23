@@ -17,6 +17,8 @@ use crate::{state::Haven, util};
 const FILE: &str = "activity.bin";
 const KEPT: usize = 2000;
 const LONGEST_REASON: usize = 500;
+/// Clients can send anything as the name of a tool.
+const LONGEST_NAME: usize = 200;
 
 #[derive(Default)]
 pub struct Activity {
@@ -72,6 +74,7 @@ impl Activity {
     pub fn record(&self, request: Request, elapsed: Duration, outcome: Outcome, reason: Option<String>) {
         let Request { key, server, what } = request;
         let after_ms = elapsed.as_millis().try_into().unwrap_or(u64::MAX);
+        let what = what.chars().take(LONGEST_NAME).collect();
         let reason = reason.map(|reason| reason.chars().take(LONGEST_REASON).collect());
         let mut entries = self.entries();
         entries.truncate(KEPT - 1);

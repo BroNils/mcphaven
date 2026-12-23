@@ -59,7 +59,7 @@ docker compose up --detach --wait
 sign_in
 api "$gateway/api/servers" -d "$servers"
 wait_until_ready 2
-jq '.servers[] | {name, tools: (.probe.tools | length)}' <<< "$state"
+jq -e '[.servers[] | .tools | length] | min > 0' <<< "$state"
 
 step "every client has a process of its own, without npx around it"
 key="$(key)"
@@ -117,6 +117,13 @@ grep -qa JFIF screen
 api "$gateway/api/browser" -X DELETE
 
 step "what was set up survives a restart"
+# A client that listens must not keep the runner from stopping.
+session="$(mcp https://localhost/mcp/npx -d "$hello" -D - -o /dev/null | sed -n 's/^mcp-session-id: \(.*\)\r$/\1/Ip')"
+(mcp -N -H 'accept: text/event-stream' -H "mcp-session-id: $session" https://localhost/mcp/npx || true) > /dev/null 2>&1 &
+sleep 1
+SECONDS=0
+docker compose restart runner
+[ "$SECONDS" -lt 9 ] || fail "the runner had to be killed"
 docker compose restart
 docker compose up --detach --wait
 [ "$(api "$gateway/api/state" | jq '.servers | length')" = 2 ]

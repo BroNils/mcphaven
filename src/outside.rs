@@ -32,13 +32,16 @@ pub fn is_inside_literal(url: &Url) -> bool {
     }
 }
 
-/// Whether the owner runs this server in their own network. Then its login may be there as well.
+/// Whether the owner runs this server in their own network. Then its login may be there as well. A name with addresses on
+/// both sides does not count: anyone can add an address of the owner's network to their own name.
 pub async fn is_own(server: &Url) -> bool {
     let Some(host) = server.host_str() else { return false };
     if is_inside_literal(server) {
         return true;
     }
-    lookup_host((host, 0)).await.is_ok_and(|mut found| found.any(|address| is_inside(address.ip())))
+    let Ok(found) = lookup_host((host, 0)).await else { return false };
+    let mut found = found.peekable();
+    found.peek().is_some() && found.all(|address| is_inside(address.ip()))
 }
 
 fn is_inside(address: IpAddr) -> bool {

@@ -38,7 +38,9 @@ def answer(number, text):
 for line in sys.stdin:
     message = json.loads(line)
     method, number, params = message.get("method"), message.get("id"), message.get("params") or {}
-    if method == "initialize":
+    if method == "initialize" and "protocolVersion" not in params:
+        send({"id": number, "error": {"code": -32602, "message": "which version?"}})
+    elif method == "initialize":
         initialized += 1
         send({"id": number, "result": {"protocolVersion": "2025-11-25", "capabilities": {"tools": {}},
                                        "serverInfo": {"name": "stdio_server", "version": "1.0"}}})

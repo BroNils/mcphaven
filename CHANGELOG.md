@@ -11,7 +11,7 @@ What changes for people who run mcphaven. Versions follow [semantic versioning](
 - **Every client has a process of its own on local servers.** Two sessions no longer share one browser or one train of thought, and servers can ask their client questions. For servers that only look things up, “shared by everyone” saves memory. `MCPHAVEN_MAX_PROCESSES` limits them.
 - **One address for everything.** `/mcp` offers the tools of all servers as `<server>__<tool>`, and tells clients when the list changes.
 - **Activity.** What clients did, how long it took and why it failed. Arguments and results are not kept.
-- **Changed tools are shown.** You see what a server changed in the description of a tool, and can have changes wait for your approval.
+- **Changed tools are shown.** You see what a server changed in the description of a tool, and can have changes wait for your approval, also of what the server says about itself.
 - **Pinned packages.** `npx` and `uvx` servers name a version. The dashboard offers newer ones once they have been out for three days, and packages they need are held back as well.
 - **Passkeys** for the dashboard, also instead of the password, and a button that signs out all other browsers.
 - **HTTPS included.** `setup.sh --https` adds a container that gets and renews the certificate.
@@ -22,7 +22,9 @@ What changes for people who run mcphaven. Versions follow [semantic versioning](
 
 - Servers started with `npx` need half the memory and a third of the time for every client after the first.
 - Local servers cannot reach the network your machine is in. Containers see only those they need, and none can write to its own system.
-- A server on the internet cannot send the gateway to addresses in your own network.
+- A server on the internet cannot name addresses in your own network for its login.
+- Restoring a backup asks for the password, and leaves it to the present who may sign in.
+- An API key stays with the address it was entered for. Point a server at another host, and you are asked for it again.
 - Images carry a signed statement about where they come from.
 - Every change passes the official MCP conformance tests for the protocol revisions 2025-06-18, 2025-11-25 and 2026-07-28.
 

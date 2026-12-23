@@ -8,7 +8,11 @@ use semver::Version;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::{registry::Transport, state::Haven, util};
+use crate::{
+    registry::{Server, Transport},
+    state::Haven,
+    util,
+};
 
 const LARGEST_ANSWER: usize = 32 * 1024 * 1024;
 const DAY: u64 = 24 * 60 * 60;
@@ -115,11 +119,11 @@ pub async fn look(haven: &Haven, transport: &Transport) -> anyhow::Result<Option
 
 impl Update {
     pub fn is_news(&self) -> bool {
-        match (&self.current, Version::parse(&self.version)) {
-            (None, _) => true,
-            // The person may have chosen a version that is newer than what counts as settled.
-            (Some(current), Ok(new)) => Version::parse(current).map_or(*current != self.version, |current| current < new),
-            (Some(current), Err(_)) => *current != self.version,
+        let Some(current) = &self.current else { return true };
+        // The person may have chosen a version that is newer than what counts as settled.
+        match (Version::parse(current), Version::parse(&self.version)) {
+            (Ok(current), Ok(new)) => current < new,
+            _ => python_order(current).is_some_and(|current| Some(current) < python_order(&self.version)),
         }
     }
 }
@@ -160,29 +164,55 @@ fn newest_npm(package: &NpmPackage, before: u64) -> Option<(String, u64)> {
     versions.max().map(|(version, published)| (version.to_string(), published))
 }
 
+/// Python's versions have as many numbers as their makers like: an epoch, the numbers, and whether it is a test (−1), the
+/// real thing (0) or a later correction of it.
+fn python_order(version: &str) -> Option<(u64, Vec<u64>, i64)> {
+    let version = version.trim_start_matches('v');
+    let (epoch, version) = version.split_once('!').unwrap_or(("0", version));
+    let end = version.find(|c: char| !c.is_ascii_digit() && c != '.').unwrap_or(version.len());
+    let (numbers, suffix) = version.split_at(end);
+    let mut numbers = numbers.trim_end_matches('.').split('.').map(str::parse).collect::<Result<Vec<u64>, _>>().ok()?;
+    while numbers.last() == Some(&0) {
+        numbers.pop();
+    }
+    let stage = match suffix.strip_prefix("post") {
+        _ if suffix.is_empty() => 0,
+        Some(correction) => correction.parse::<u32>().map_or(1, |number| i64::from(number) + 1),
+        None => -1,
+    };
+    Some((epoch.parse().ok()?, numbers, stage))
+}
+
 fn newest_pypi(package: &Value, before: u64) -> Option<(String, u64)> {
     let versions = package["releases"].as_object()?.iter().filter_map(|(version, files)| {
-        // Letters mark versions for testing: `1.0rc1`, `1.0.dev2`.
-        let is_final = version.chars().all(|c| c.is_ascii_digit() || c == '.') || version.contains(".post");
+        let order = python_order(version).filter(|(.., stage)| *stage >= 0)?;
         let files = files.as_array()?;
         let published = files
             .iter()
             .filter(|file| file["yanked"] != true)
             .filter_map(|file| util::timestamp(file["upload_time_iso_8601"].as_str()?))
             .max()?;
-        (is_final && published <= before).then_some((published, version.clone()))
+        (published <= before).then_some((order, version.clone(), published))
     });
-    versions.max().map(|(published, version)| (version, published))
+    versions.max().map(|(_, version, published)| (version, published))
 }
 
 /// Asks once a day whether there is something newer.
 pub async fn look_for_updates(haven: &Arc<Haven>) {
     let servers: Vec<_> = haven.registry().servers.values().filter(|server| server.spec.enabled).cloned().collect();
     for server in servers {
-        match look(haven, &server.spec.transport).await {
-            Ok(update) => server.live.update.store(update.map(Arc::new)),
-            Err(error) => tracing::info!(server = server.spec.name, "cannot look for a newer version: {error:#}"),
-        }
+        look_for_update(haven, &server).await;
+    }
+}
+
+pub async fn look_for_update(haven: &Haven, server: &Server) {
+    let found = look(haven, &server.spec.transport).await;
+    // The command may have changed in the meantime.
+    let is_current = haven.server(&server.spec.name).is_ok_and(|now| now.spec.transport == server.spec.transport);
+    match found {
+        Ok(update) if is_current => server.live.update.store(update.map(Arc::new)),
+        Ok(_) => {}
+        Err(error) => tracing::info!(server = server.spec.name, "cannot look for a newer version: {error:#}"),
     }
 }
 
@@ -232,6 +262,9 @@ mod tests {
         let file = |day: u32, yanked: bool| json!([{ "upload_time_iso_8601": format!("1970-01-0{day}T00:00:00.123456Z"), "yanked": yanked }]);
         let package = json!({ "releases": { "0.9": file(2, false), "0.10": file(3, false), "0.11": file(4, true), "1.0rc1": file(4, false), "1.0": file(8, false), "0": [] } });
         assert_eq!(newest_pypi(&package, 5 * DAY), Some(("0.10".into(), 2 * DAY)));
+        // The latest is not the newest when an old line gets a correction.
+        let package = json!({ "releases": { "2.0": file(2, false), "1.9.1": file(4, false), "2.0.post1": file(3, false) } });
+        assert_eq!(newest_pypi(&package, 5 * DAY), Some(("2.0.post1".into(), 2 * DAY)));
     }
 
     #[test]
@@ -239,5 +272,7 @@ mod tests {
         let update = |current: Option<&str>| Update { current: current.map(Into::into), version: "1.10.0".into(), published: 0 };
         assert!(update(None).is_news() && update(Some("1.9.0")).is_news());
         assert!(!update(Some("1.10.0")).is_news() && !update(Some("2.0.0")).is_news());
+        assert!(update(Some("1.9")).is_news() && update(Some("1.10rc1")).is_news());
+        assert!(!update(Some("1.10")).is_news() && !update(Some("2.0")).is_news() && !update(Some("1.10.post2")).is_news());
     }
 }

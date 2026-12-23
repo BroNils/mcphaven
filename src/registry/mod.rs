@@ -91,11 +91,26 @@ impl Registry {
                 let mut others = current.servers.values().filter(|other| other.has_same_target(&server.spec));
                 others.next().filter(|_| alone(self, &server.spec) && alone(current, &server.spec))
             };
-            if let Some(same) = namesake.or_else(renamed).filter(|same| same.live.credentials.load().is_some()) {
+            let Some(same) = namesake.or_else(renamed) else { continue };
+            if same.live.credentials.load().is_some() {
                 kept.push(Arc::new(Server { spec: server.spec.clone(), live: Arc::clone(&same.live) }));
+            } else {
+                // What the person has agreed to does not depend on a login.
+                server.live.definitions.store(same.live.definitions.load_full());
             }
         }
         self.servers.extend(kept.into_iter().map(|server| (server.spec.name.clone(), server)));
+    }
+
+    /// Leaves it to the present who may sign in. Otherwise a backup would bring back passkeys and sessions that were ended
+    /// since then. A new gateway takes the passkeys over, but goes on accepting the password, because they may belong to
+    /// another address.
+    pub fn keep_owner_of(&mut self, current: &Self) {
+        self.sessions_since = current.sessions_since;
+        self.only_passkeys = current.only_passkeys;
+        if !current.passkeys.is_empty() {
+            self.passkeys.clone_from(&current.passkeys);
+        }
     }
 
     fn snapshot(&self) -> Snapshot {

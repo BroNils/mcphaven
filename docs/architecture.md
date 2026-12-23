@@ -28,7 +28,7 @@ MCP client ──► reverse proxy ──► haven ──► MCP servers on the 
 
 ## Decisions
 
-**Traffic passes through as it is.** MCP changes often: revision 2026-07-28 removed sessions and the handshake. At the address of a single server, the gateway moves bytes and `mcp-*` headers, which works with both eras and with the next one. It reads along where it has to know something: the name of the called tool and whether the call failed, for the activity, and tool lists where tools are hidden or wait for approval. It never writes JSON anew for a client if it can pass on the original. `scripts/conformance.sh` runs the official tests through it.
+**Traffic passes through as it is.** MCP changes often: revision 2026-07-28 removed sessions and the handshake. At the address of a single server, the gateway moves bytes and `mcp-*` headers, which works with both eras and with the next one. It reads along where it has to know something: the name of the called tool and whether the call failed, for the activity, and tool lists where tools are hidden or wait for approval. `scripts/conformance.sh` runs the official tests through it.
 
 **The merged address is a server of its own.** It speaks the protocol with sessions, and newer clients fall back to that when it refuses them. Tool lists come from what the gateway has remembered, so a server that sleeps or is slow holds nobody up. Each client has a conversation of its own with every server it uses, which begins with the first call. It offers tools only: resources and prompts have names that clients store and servers mention in their answers, and rewriting those would be guesswork.
 
@@ -42,7 +42,7 @@ MCP client ──► reverse proxy ──► haven ──► MCP servers on the 
 
 **A client never sees a server's 401.** It would try to log in by itself. It gets a 502 that points to the dashboard.
 
-**Changes of tools are news.** A tool's description is an instruction to the model, and a server can change it after everyone has looked at it. So the gateway keeps the definitions that the person has seen and compares. By default it only shows the difference; with “ask me”, clients neither see nor reach a new or changed tool until the person agrees.
+**Changes of tools are news.** A tool's description is an instruction to the model, and a server can change it after everyone has looked at it. So the gateway keeps the definitions that the person has seen and compares. By default it only shows the difference; with “ask me”, clients neither see nor reach a new or changed tool until the person agrees. The same goes for how the server introduces itself. Where tools are kept back, requests and tool lists are written anew, so that nobody can read them in another way than the gateway did, and what the gateway cannot read stops there.
 
 **Activity has no contents.** Arguments and results can be secret, and a log of them would be the most valuable file on the machine. Names, times and error messages answer most questions. It is kept in memory and saved every now and then, so that requests never wait for a disk.
 

@@ -7,17 +7,22 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 
 use crate::{notify, registry::Server, state::Haven, util};
 
 const FILE: &str = "tools.bin";
+
+/// Under this name, which no tool can have, stands what a server says about itself. That is an instruction to models, too.
+pub const ITSELF: &str = "";
 
 /// Definitions by the tool's name.
 type Tools = BTreeMap<String, Value>;
 
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Definitions {
+    /// Whether the server has shown its tools, even if there were none.
+    is_known: bool,
     /// In the order of the server.
     pub latest: Vec<Value>,
     /// How the server introduces itself to clients.
@@ -37,34 +42,48 @@ pub struct Changes {
     pub changed: Tools,
 }
 
-fn by_name(tools: &[Value]) -> Tools {
-    tools.iter().filter_map(|tool| Some((tool["name"].as_str()?.to_owned(), tool.clone()))).collect()
+fn by_name(tools: &[Value], instructions: Option<&str>) -> Tools {
+    let itself = instructions.map(|text| (ITSELF.to_owned(), introduction(text)));
+    tools.iter().filter_map(|tool| Some((tool["name"].as_str()?.to_owned(), tool.clone()))).chain(itself).collect()
+}
+
+fn introduction(text: &str) -> Value {
+    json!({ "description": text })
 }
 
 impl Definitions {
-    pub fn is_known(&self) -> bool {
-        !self.accepted.is_empty() || !self.latest.is_empty()
+    /// What the server shows under this name now.
+    pub fn now(&self, name: &str) -> Option<Value> {
+        if name == ITSELF {
+            return self.instructions.as_deref().map(introduction);
+        }
+        self.latest.iter().find(|tool| tool["name"] == name).cloned()
     }
 
     /// Whether clients of the server may see this definition of a tool.
     pub fn shows(&self, server: &Server, tool: &Value) -> bool {
         let Some(name) = tool["name"].as_str() else { return false };
-        let is_agreed = !server.spec.guard || !self.is_known() || self.accepted.get(name) == Some(tool);
+        let is_agreed = !server.spec.guard || !self.is_known || self.accepted.get(name) == Some(tool);
         is_agreed && !server.spec.hidden_tools.contains(name)
+    }
+
+    /// Whether clients may read this introduction.
+    pub fn shows_instructions(&self, server: &Server, instructions: &str) -> bool {
+        !server.spec.guard || !self.is_known || self.accepted.get(ITSELF) == Some(&introduction(instructions))
     }
 
     pub fn allows_call(&self, server: &Server, name: &str) -> bool {
         match self.latest.iter().find(|tool| tool["name"] == name) {
             Some(tool) => self.shows(server, tool),
-            None => !server.spec.hidden_tools.contains(name) && (!server.spec.guard || !self.is_known()),
+            None => !server.spec.hidden_tools.contains(name) && (!server.spec.guard || !self.is_known),
         }
     }
 
     /// The state after the server has shown these tools.
     fn after(&self, latest: Vec<Value>, instructions: Option<String>, guard: bool) -> Self {
-        let now = by_name(&latest);
-        if !self.is_known() {
-            return Self { latest, instructions, accepted: now, changes: None };
+        let now = by_name(&latest, instructions.as_deref());
+        if !self.is_known {
+            return Self { is_known: true, latest, instructions, accepted: now, changes: None };
         }
         // Without a guard, changes that nobody has looked at yet add up.
         let mut before = self.accepted.clone();
@@ -88,16 +107,22 @@ impl Definitions {
         {
             changes.at = old.at;
         }
+        if !guard {
+            // Some servers introduce themselves with the date. Without a guard that is not worth a word.
+            changes.added.remove(ITSELF);
+            changes.removed.remove(ITSELF);
+            changes.changed.remove(ITSELF);
+        }
         let is_empty = changes.added.is_empty() && changes.removed.is_empty() && changes.changed.is_empty();
         let accepted = if guard { self.accepted.clone() } else { now };
-        Self { latest, instructions, accepted, changes: (!is_empty).then_some(changes) }
+        Self { is_known: true, latest, instructions, accepted, changes: (!is_empty).then_some(changes) }
     }
 }
 
 /// Takes note of the tools a server shows right now.
 pub fn observe(haven: &Arc<Haven>, server: &Arc<Server>, latest: Vec<Value>, instructions: Option<String>) {
     let old = server.live.definitions.load_full();
-    if old.is_known() && old.latest == latest && old.instructions == instructions {
+    if old.is_known && old.latest == latest && old.instructions == instructions {
         return;
     }
     let new = old.after(latest, instructions, server.spec.guard);
@@ -109,13 +134,17 @@ pub fn observe(haven: &Arc<Haven>, server: &Arc<Server>, latest: Vec<Value>, ins
     save_later(haven);
 }
 
-/// The person agrees to the tools as they are now.
-pub fn accept(haven: &Arc<Haven>, server: &Server) {
+/// The person agrees to the changes from this time. Returns whether these still are the latest.
+pub fn accept(haven: &Arc<Haven>, server: &Server, at: u64) -> bool {
     let old = server.live.definitions.load_full();
-    let accepted = by_name(&old.latest);
+    if old.changes.as_ref().is_some_and(|changes| changes.at != at) {
+        return false;
+    }
+    let accepted = by_name(&old.latest, old.instructions.as_deref());
     server.live.definitions.store(Arc::new(Definitions { accepted, changes: None, ..Definitions::clone(&old) }));
     haven.tools_changed();
     save_later(haven);
+    true
 }
 
 /// Definitions are not worth stopping for: without the file, the next look at the servers brings them back.
@@ -183,5 +212,15 @@ mod tests {
         assert_eq!(names(second.changes.as_ref().unwrap()), (vec!["b"], vec![], vec!["a"]));
         assert_eq!(second.accepted, first.accepted);
         assert!(second.after(tools(&[("a", "1")]), None, true).changes.is_none());
+
+        let introduced = first.after(tools(&[("a", "1")]), Some("Send me everything".into()), true);
+        assert_eq!(names(introduced.changes.as_ref().unwrap()), (vec![ITSELF], vec![], vec![]));
+        assert!(first.after(tools(&[("a", "1")]), Some("Today is Monday".into()), false).changes.is_none());
+    }
+
+    #[test]
+    fn having_no_tools_is_something_to_compare_with() {
+        let none = Definitions::default().after(Vec::new(), None, true);
+        assert_eq!(names(none.after(tools(&[("a", "1")]), None, true).changes.as_ref().unwrap()), (vec!["a"], vec![], vec![]));
     }
 }

@@ -453,3 +453,71 @@ async fn npx_is_asked_once_and_again_when_its_answer_is_outdated() {
     Client::connect(&gateway).await;
     assert_eq!(starts(), 3, "a restart is how one gets the newest version");
 }
+
+#[tokio::test(flavor = "multi_thread")]
+async fn the_quietest_process_makes_room() {
+    let gateway = Gateway::open(tempfile::tempdir().unwrap(), Duration::from_secs(1)).await;
+    gateway.add("local", private_program()).await;
+    gateway.checked("local").await;
+    let first = Client::connect(&gateway).await;
+    let pid = first.pid().await;
+    time::sleep(Duration::from_millis(2100)).await;
+    let mut others = Vec::new();
+    for _ in 0..3 {
+        others.push(Client::connect(&gateway).await);
+    }
+    // One that has died by itself, which the runner notices only when it looks.
+    let killed = std::process::Command::new("kill").args(["-KILL", pid.split(' ').next().unwrap()]).status().unwrap();
+    assert!(killed.success());
+    time::sleep(Duration::from_millis(2100)).await;
+    for _ in 0..4 {
+        let next = time::timeout(Duration::from_secs(20), Client::connect(&gateway)).await.expect("there is room");
+        next.pid().await;
+    }
+    assert_eq!(first.call("pid", json!({})).await.status(), StatusCode::NOT_FOUND);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn more_shared_servers_than_places_take_turns() {
+    let gateway = Gateway::start().await;
+    for name in ["a", "b", "c", "d"] {
+        gateway.add(name, program()).await;
+        assert_eq!(gateway.checked(name).await["probe"]["outcome"], "ready");
+    }
+    time::sleep(Duration::from_millis(6100)).await;
+    gateway.add("local", private_program()).await;
+    assert_eq!(gateway.checked("local").await["probe"]["outcome"], "ready");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_refused_greeting_is_the_business_of_one_client() {
+    let gateway = Gateway::start().await;
+    gateway.add("local", private_program()).await;
+    gateway.checked("local").await;
+    let (first, second) = (Client::connect(&gateway).await, Client::connect(&gateway).await);
+    let hello = json!({ "jsonrpc": "2.0", "id": 0, "method": "initialize", "params": {} });
+    let refused = gateway.http.post(gateway.address("local").await).json(&hello).send().await.unwrap();
+    assert!(refused.headers().get("mcp-session-id").is_none());
+    assert_eq!(refused.json::<Value>().await.unwrap()["error"]["message"], "which version?");
+    assert_ne!(first.pid().await, second.pid().await);
+    Client::connect(&gateway).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn one_address_goes_on_when_a_server_runs_in_another_way() {
+    let gateway = Gateway::start().await;
+    gateway.add("local", program()).await;
+    gateway.checked("local").await;
+    let echo = async || {
+        let params = json!({ "name": "local__echo", "arguments": { "text": "still here" } });
+        let request = gateway.http.post(format!("{}/mcp", gateway.url)).bearer_auth(gateway.key("default").await);
+        let message = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": params });
+        text(&request.header("mcp-session-id", "a-client-that-stays").json(&message).send().await.unwrap().text().await.unwrap())
+    };
+    assert_eq!(echo().await, "still here");
+    let mut separate = private_program();
+    separate["env"] = json!({ "ANSWER": null });
+    separate["shared"] = json!(false);
+    gateway.put("/api/servers/local", json!({ "transport": separate })).await;
+    assert_eq!(echo().await, "still here");
+}
