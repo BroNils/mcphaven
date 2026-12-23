@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use url::Url;
 
-use crate::registry::{Transport, new_home, slug};
+use crate::registry::{LoginOptions, Transport, new_home, slug};
 
 #[derive(Debug, PartialEq, Serialize, Deserialize)]
 pub struct Draft {
@@ -34,7 +34,7 @@ fn from_url(url: Url) -> Result<Draft, String> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err("The address has to start with https://.".into());
     }
-    let transport = Transport::Http { headers: BTreeMap::new(), client: None, url };
+    let transport = Transport::Http { headers: BTreeMap::new(), client: None, login: LoginOptions::default(), url };
     Ok(Draft { name: suggest_name(&transport), transport })
 }
 
@@ -64,7 +64,7 @@ fn read_entry(entry: &Map<String, Value>) -> Option<Transport> {
         values.map(|(name, value)| (name.clone(), value.as_str().map_or_else(|| value.to_string(), str::to_owned))).collect()
     };
     if let Some(url) = ["url", "serverUrl", "httpUrl"].iter().find_map(|field| entry.get(*field)?.as_str()?.parse().ok()) {
-        return Some(Transport::Http { url, headers: texts("headers"), client: None });
+        return Some(Transport::Http { url, headers: texts("headers"), client: None, login: LoginOptions::default() });
     }
     // Some clients write the command and its arguments as one list.
     let mut words: Vec<String> = match entry.get("command")? {
@@ -134,7 +134,7 @@ fn read_claude_command(words: &[String]) -> Result<Draft, String> {
     }
     let [name, target, ..] = plain.as_slice() else { return Err(EXPECTED.into()) };
     let transport = match target.parse::<Url>() {
-        Ok(url) if url.has_host() => Transport::Http { url, headers, client: None },
+        Ok(url) if url.has_host() => Transport::Http { url, headers, client: None, login: LoginOptions::default() },
         _ => local(plain[1..].to_vec(), env).ok_or(EXPECTED)?,
     };
     Ok(Draft { name: slug(name), transport })
@@ -181,7 +181,7 @@ mod tests {
 
     fn http(url: &str, headers: &[(&str, &str)]) -> Transport {
         let headers = headers.iter().map(|(name, value)| ((*name).to_owned(), (*value).to_owned())).collect();
-        Transport::Http { url: url.parse().unwrap(), headers, client: None }
+        Transport::Http { url: url.parse().unwrap(), headers, client: None, login: LoginOptions::default() }
     }
 
     fn program(words: &[&str], env: &[(&str, &str)]) -> Transport {

@@ -43,11 +43,14 @@ struct PendingLogin {
 
 /// Prepares a login and returns the page the person has to visit.
 pub async fn start(haven: &Haven, server: &Server) -> Result<Url, ApiError> {
-    let Transport::Http { url, client, .. } = &server.spec.transport else {
+    let Transport::Http { url, client, login, .. } = &server.spec.transport else {
         return Err(ApiError::Invalid("Local servers get their keys as environment variables.".into()));
     };
     let failed = |error: anyhow::Error| ApiError::Upstream(format!("Cannot start the login: {error:#}."));
-    let endpoints = discovery::discover(&haven.http, url).await.map_err(failed)?;
+    let mut endpoints = discovery::discover(haven, url).await.map_err(failed)?;
+    if let Some(scope) = login.scope.as_ref().filter(|scope| !scope.is_empty()) {
+        endpoints.scope = Some(scope.clone());
+    }
     let client = match client {
         Some(client) => client.clone(),
         None => register(haven, &endpoints).await.map_err(failed)?,
@@ -56,6 +59,12 @@ pub async fn start(haven: &Haven, server: &Server) -> Result<Url, ApiError> {
     let state = util::random_token::<24>();
     let verifier = util::random_token::<48>();
     let mut page = endpoints.login.authorization_endpoint;
+    let mut extra = login.parameters.clone();
+    if page.host_str() == Some("accounts.google.com") {
+        // Google gives a refresh token only this way.
+        extra.entry("access_type".into()).or_insert_with(|| "offline".into());
+        extra.entry("prompt".into()).or_insert_with(|| "consent".into());
+    }
     page.query_pairs_mut()
         .append_pair("response_type", "code")
         .append_pair("client_id", &client.id)
@@ -64,14 +73,20 @@ pub async fn start(haven: &Haven, server: &Server) -> Result<Url, ApiError> {
         .append_pair("code_challenge", &URL_SAFE_NO_PAD.encode(Sha256::digest(&verifier)))
         .append_pair("code_challenge_method", "S256")
         .append_pair("resource", &endpoints.resource)
-        .extend_pairs(endpoints.scope.map(|scope| ("scope", scope)));
+        .extend_pairs(endpoints.scope.map(|scope| ("scope", scope)))
+        .extend_pairs(&extra);
 
     let mut pending = haven.logins.0.lock().await;
     pending.retain(|_, login| login.started + PATIENCE > util::now());
     let login = PendingLogin {
         server: server.spec.name.clone(),
         address: url.clone(),
-        grant: Grant { token_endpoint: endpoints.login.token_endpoint, client, resource: endpoints.resource },
+        grant: Grant {
+            token_endpoint: endpoints.login.token_endpoint,
+            client,
+            resource: endpoints.resource,
+            is_public: endpoints.is_public,
+        },
         issuer: endpoints.login.issuer,
         verifier,
         started: util::now(),
@@ -98,7 +113,13 @@ async fn register(haven: &Haven, endpoints: &discovery::Endpoints) -> anyhow::Re
     if let Some(scope) = &endpoints.scope {
         metadata["scope"] = json!(scope);
     }
-    let answer = haven.http.post(endpoint.clone()).json(&metadata).send().await.context("cannot reach the login server")?;
+    let answer = haven
+        .client_for(endpoints.is_public)
+        .post(endpoint.clone())
+        .json(&metadata)
+        .send()
+        .await
+        .context("cannot reach the login server")?;
     if !answer.status().is_success() {
         bail!("the login server refused to register mcphaven ({})", answer.status());
     }
@@ -176,7 +197,7 @@ async fn finish(haven: &Arc<Haven>, login: PendingLogin, callback: Callback) -> 
         ("redirect_uri", redirect_uri.as_str()),
         ("code_verifier", &login.verifier),
     ];
-    let credentials = login.grant.request(&haven.http, &fields).await?;
+    let credentials = login.grant.request(haven, &fields).await?;
     let server = haven.server(&login.server)?;
     if !matches!(&server.spec.transport, Transport::Http { url, .. } if *url == login.address) {
         bail!("the server's address changed in the meantime");

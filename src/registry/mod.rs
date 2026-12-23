@@ -5,7 +5,7 @@ mod server;
 mod store;
 mod vault;
 
-pub use model::{Key, OAuthClient, ServerSpec, Transport, new_home, slug};
+pub use model::{Key, LoginOptions, OAuthClient, ServerSpec, Transport, new_home, slug};
 pub use server::{Live, Server};
 pub use store::Store;
 pub use vault::Vault;
@@ -13,6 +13,7 @@ pub use vault::Vault;
 use std::{collections::BTreeMap, sync::Arc};
 
 use url::Url;
+use webauthn_rs::prelude::Passkey;
 
 use crate::util;
 use model::{SavedServer, Snapshot};
@@ -21,18 +22,24 @@ use model::{SavedServer, Snapshot};
 const VERSION: u32 = 1;
 
 /// An immutable view of the configuration. Requests read it without locks; changes build a new one and swap it in.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct Registry {
     /// By the name the person gave them.
     pub keys: BTreeMap<String, Key>,
     pub servers: BTreeMap<String, Arc<Server>>,
     /// Where to send a message when a server stops working.
     pub notify: Option<Url>,
+    /// Of the owner, by the name of the device.
+    pub passkeys: BTreeMap<String, Passkey>,
+    /// Whether the password is no longer good enough.
+    pub only_passkeys: bool,
+    /// Sign-ins from before this time do not count any more.
+    pub sessions_since: u64,
 }
 
 impl Registry {
     fn empty() -> Self {
-        Self { keys: [("default".to_owned(), Key::new(None))].into(), servers: BTreeMap::new(), notify: None }
+        Self { keys: [("default".to_owned(), Key::new(None))].into(), servers: BTreeMap::new(), ..Self::default() }
     }
 
     /// The key a client presented, with its name. Looks at every key, so that the time it takes says nothing.
@@ -96,7 +103,16 @@ impl Registry {
             spec: server.spec.clone(),
             credentials: server.live.credentials.load().as_deref().cloned(),
         });
-        Snapshot { version: VERSION, keys: self.keys.clone(), key: None, notify: self.notify.clone(), servers: servers.collect() }
+        Snapshot {
+            version: VERSION,
+            keys: self.keys.clone(),
+            key: None,
+            notify: self.notify.clone(),
+            passkeys: self.passkeys.clone(),
+            only_passkeys: self.only_passkeys,
+            sessions_since: self.sessions_since,
+            servers: servers.collect(),
+        }
     }
 }
 
@@ -107,10 +123,12 @@ impl From<Snapshot> for Registry {
             server.live.credentials.store(saved.credentials.map(Arc::new));
             (server.spec.name.clone(), Arc::new(server))
         });
+        let servers = servers.collect();
         let mut keys = snapshot.keys;
         if let Some(secret) = snapshot.key {
             keys.insert("default".into(), Key { secret, ..Key::new(None) });
         }
-        Self { keys, servers: servers.collect(), notify: snapshot.notify }
+        let Snapshot { notify, passkeys, only_passkeys, sessions_since, .. } = snapshot;
+        Self { keys, servers, notify, passkeys, only_passkeys, sessions_since }
     }
 }

@@ -17,16 +17,18 @@ use tokio::{task::JoinHandle, time};
 use super::{
     input::{self, Draft},
     keys::{self, KeyView},
+    passkeys::Confirmed,
 };
 use crate::{
     activity::{self, Entry, Outcome},
     catalog,
-    definitions::{self, Changes},
+    definitions::{self, Changes, Definitions},
     error::ApiError,
     gateway::{self, Summary},
     oauth,
+    packages::{self, Update},
     probe::{self, Probe},
-    registry::{OAuthClient, Registry, Server, ServerSpec, Transport, new_home, slug},
+    registry::{LoginOptions, OAuthClient, Registry, Server, ServerSpec, Transport, new_home, slug},
     runner::{self, Definition, Programs},
     state::Haven,
     util,
@@ -34,6 +36,7 @@ use crate::{
 
 /// Seconds until a server that did not work is checked again.
 const SECOND_LOOK: u64 = 5 * 60;
+const DAY: u64 = 24 * 60 * 60;
 /// How many failures the page of a server shows.
 const FAILURES: usize = 10;
 /// And the page with everything.
@@ -46,6 +49,10 @@ type Answer<T = StatusCode> = Result<T, ApiError>;
 
 #[derive(Serialize)]
 pub struct StateView {
+    version: &'static str,
+    passkeys: Vec<String>,
+    passkeys_possible: bool,
+    only_passkeys: bool,
     /// Address of every server, up to its name.
     endpoint: String,
     /// `None` when the gateway was set up without a runner.
@@ -69,6 +76,8 @@ struct ServerView {
     hidden_tools: BTreeSet<String>,
     /// The page on which a local server wants the person to log in.
     login_page: Option<String>,
+    /// A newer version of a local server's package, or the only one if the command names none.
+    update: Option<Update>,
     /// Running processes of a local server.
     processes: Option<usize>,
     stats: Summary,
@@ -77,7 +86,31 @@ struct ServerView {
     tools: Vec<ToolView>,
     guard: bool,
     /// What the server has changed since the person last looked.
-    changes: Option<Changes>,
+    changes: Option<ChangesView>,
+}
+
+#[derive(Serialize)]
+struct ChangesView {
+    at: u64,
+    added: BTreeSet<String>,
+    removed: Vec<String>,
+    changed: Vec<ChangeView>,
+}
+
+#[derive(Serialize)]
+struct ChangeView {
+    name: String,
+    before: Value,
+    after: Value,
+}
+
+impl ChangesView {
+    fn of(definitions: &Definitions) -> Option<Self> {
+        let Changes { at, added, removed, changed } = definitions.changes.clone()?;
+        let after = |name: &String| definitions.latest.iter().find(|tool| tool["name"] == *name).cloned().unwrap_or_default();
+        let changed = changed.into_iter().map(|(name, before)| ChangeView { after: after(&name), name, before });
+        Some(Self { at, added, removed: removed.into_keys().collect(), changed: changed.collect() })
+    }
 }
 
 #[derive(Serialize)]
@@ -91,6 +124,10 @@ pub async fn state(State(haven): Shared) -> Json<StateView> {
     let status = haven.local_status().await;
     let registry = haven.registry();
     Json(StateView {
+        version: env!("CARGO_PKG_VERSION"),
+        passkeys: registry.passkeys.keys().cloned().collect(),
+        passkeys_possible: haven.passkeys.are_possible(),
+        only_passkeys: registry.only_passkeys,
         endpoint: haven.endpoint().into(),
         runner_online: haven.runner.as_ref().map(|_| haven.runner_online()),
         has_browser: haven.browser.is_some(),
@@ -111,7 +148,8 @@ fn view(haven: &Haven, server: &Server, status: Option<&runner::Status>) -> Serv
     ServerView {
         tools: definitions.latest.iter().map(tool).collect(),
         guard: server.spec.guard,
-        changes: definitions.changes.clone(),
+        update: server.live.update.load().as_deref().filter(|update| update.is_news()).cloned(),
+        changes: ChangesView::of(&definitions),
         name: server.spec.name.clone(),
         enabled: server.spec.enabled,
         transport: without_secrets(&server.spec.transport),
@@ -130,8 +168,9 @@ fn view(haven: &Haven, server: &Server, status: Option<&runner::Status>) -> Serv
 fn without_secrets(transport: &Transport) -> Value {
     let names = |values: &BTreeMap<String, String>| values.keys().cloned().collect::<Vec<_>>();
     match transport {
-        Transport::Http { url, headers, client } => {
-            json!({ "kind": "http", "url": url, "headers": names(headers), "client_id": client.as_ref().map(|client| &client.id) })
+        Transport::Http { url, headers, client, login } => {
+            let client_id = client.as_ref().map(|client| &client.id);
+            json!({ "kind": "http", "url": url, "headers": names(headers), "client_id": client_id, "login": login })
         }
         Transport::Local { command, args, env, shared, .. } => {
             json!({ "kind": "local", "command": command, "args": args, "env": names(env), "shared": shared })
@@ -159,8 +198,10 @@ pub async fn catalog(State(haven): Shared, Query(search): Query<Search>) -> Answ
     found.map(Json).map_err(|error| ApiError::Upstream(format!("The catalog does not answer: {error:#}.")))
 }
 
-pub async fn add(State(haven): Shared, Json(drafts): Json<Vec<Draft>>) -> Answer {
+pub async fn add(State(haven): Shared, Json(mut drafts): Json<Vec<Draft>>) -> Answer {
     let has_runner = haven.runner.is_some();
+    // From the start, a local server runs the version it was added with.
+    future::join_all(drafts.iter_mut().map(|draft| pin(&haven, &mut draft.transport))).await;
     let names = haven
         .update(|registry| {
             let mut names = Vec::new();
@@ -181,6 +222,54 @@ pub async fn add(State(haven): Shared, Json(drafts): Json<Vec<Draft>>) -> Answer
         .await?;
     after_change(haven, names).await;
     Ok(StatusCode::CREATED)
+}
+
+/// Names the version in a command that would take the newest one at every start. Without an answer from the registry the
+/// command stays as it is, and the page of the server says so.
+async fn pin(haven: &Haven, transport: &mut Transport) {
+    if let Ok(Some(Update { current: None, version, .. })) = packages::look(haven, transport).await
+        && let Some(pinned) = packages::at_version(transport, &version)
+    {
+        *transport = pinned;
+    }
+}
+
+pub async fn look_for_updates(State(haven): Shared) -> StatusCode {
+    packages::look_for_updates(&haven).await;
+    StatusCode::NO_CONTENT
+}
+
+/// Changes to the version that was offered.
+pub async fn update(State(haven): Shared, Path(name): Path<String>) -> Answer {
+    let server = haven.server(&name)?;
+    let offered = server.live.update.load_full().ok_or_else(|| ApiError::Invalid("There is no newer version.".into()))?;
+    haven
+        .update(|registry| {
+            let mut spec = haven.server(&name)?.spec.clone();
+            let transport = packages::at_version(&spec.transport, &offered.version);
+            spec.transport = transport.ok_or_else(|| ApiError::Invalid("This command names no package.".into()))?;
+            registry.put(spec);
+            Ok(())
+        })
+        .await?;
+    server.live.update.store(None);
+    after_change(haven, vec![name]).await;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// All servers in the format other programs read, with their keys. Whoever leaves takes everything along. The dashboard
+/// shows these keys nowhere else, so an open browser is not enough.
+pub async fn export(State(haven): Shared, Json(confirmed): Json<Confirmed>) -> Answer<Json<Value>> {
+    haven.sessions.check_password(&haven, &confirmed.password).await?;
+    let registry = haven.registry();
+    let servers = registry.servers.values().map(|server| {
+        let entry = match &server.spec.transport {
+            Transport::Http { url, headers, .. } => json!({ "type": "http", "url": url, "headers": headers }),
+            Transport::Local { command, args, env, .. } => json!({ "command": command, "args": args, "env": env }),
+        };
+        (server.spec.name.clone(), entry)
+    });
+    Ok(Json(json!({ "mcpServers": servers.collect::<serde_json::Map<_, _>>() })))
 }
 
 fn free_name(registry: &Registry, wanted: &str) -> Answer<String> {
@@ -218,8 +307,20 @@ pub struct Edit {
 #[derive(Deserialize)]
 #[serde(tag = "kind", rename_all = "lowercase")]
 enum TransportEdit {
-    Http { url: url::Url, headers: SecretEdits, client_id: Option<String>, client_secret: Option<String> },
-    Local { command: String, args: Vec<String>, env: SecretEdits, shared: bool },
+    Http {
+        url: url::Url,
+        headers: SecretEdits,
+        client_id: Option<String>,
+        client_secret: Option<String>,
+        #[serde(default)]
+        login: LoginOptions,
+    },
+    Local {
+        command: String,
+        args: Vec<String>,
+        env: SecretEdits,
+        shared: bool,
+    },
 }
 
 /// `null` keeps the value the gateway already has. Names that are missing are removed.
@@ -260,7 +361,7 @@ fn apply(edit: TransportEdit, old: &Transport) -> Transport {
             .collect()
     };
     match edit {
-        TransportEdit::Http { url, headers, client_id, client_secret } => {
+        TransportEdit::Http { url, headers, client_id, client_secret, login } => {
             let (old_headers, old_client) = match old {
                 Transport::Http { headers, client, .. } => (Some(headers), client.as_ref()),
                 Transport::Local { .. } => (None, None),
@@ -269,7 +370,7 @@ fn apply(edit: TransportEdit, old: &Transport) -> Transport {
                 let kept = old_client.filter(|old| old.id == id).and_then(|old| old.secret.clone());
                 OAuthClient { id, secret: client_secret.filter(|secret| !secret.is_empty()).or(kept) }
             });
-            Transport::Http { url, headers: merge(headers, old_headers), client }
+            Transport::Http { url, headers: merge(headers, old_headers), client, login }
         }
         TransportEdit::Local { command, args, env, shared } => {
             let (old_env, home) = match old {
@@ -390,11 +491,17 @@ pub async fn check_all(haven: Arc<Haven>) {
 pub async fn look_after(haven: Arc<Haven>) {
     let mut turns = time::interval(Duration::from_secs(15));
     let mut second_look: Option<JoinHandle<()>> = None;
+    let mut looked_for_updates = 0;
     loop {
         turns.tick().await;
         let runner_is_back = sync_runner(&haven).await;
         activity::save(&haven).await;
         gateway::forget_quiet(&haven).await;
+        if looked_for_updates + DAY < util::now() {
+            looked_for_updates = util::now();
+            let haven = Arc::clone(&haven);
+            tokio::spawn(async move { packages::look_for_updates(&haven).await });
+        }
         if second_look.as_ref().is_some_and(|look| !look.is_finished()) {
             continue;
         }

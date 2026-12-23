@@ -7,7 +7,7 @@ use arc_swap::{ArcSwap, ArcSwapOption};
 use tokio::sync::Mutex;
 
 use super::{ServerSpec, Transport};
-use crate::{definitions::Definitions, gateway::Stats, oauth::Credentials, probe::Probe};
+use crate::{definitions::Definitions, gateway::Stats, oauth::Credentials, packages::Update, probe::Probe};
 
 pub struct Server {
     pub spec: ServerSpec,
@@ -25,6 +25,8 @@ pub struct Live {
     pub failed_checks: AtomicU32,
     pub probe: ArcSwapOption<Probe>,
     pub definitions: ArcSwap<Definitions>,
+    /// What the package registry offers, for a local server.
+    pub update: ArcSwapOption<Update>,
     needs_login: AtomicBool,
     /// When the person was last told that the login ended. Zero after a new login.
     pub login_reported: AtomicU64,

@@ -15,6 +15,8 @@ pub mod error;
 pub mod gateway;
 mod notify;
 pub mod oauth;
+mod outside;
+mod packages;
 pub mod probe;
 pub mod registry;
 pub mod runner;

@@ -59,6 +59,10 @@ impl Gateway {
     }
 
     pub async fn open(folder: TempDir, idle: Duration) -> Self {
+        Self::with(folder, idle, |_| {}).await
+    }
+
+    pub async fn with(folder: TempDir, idle: Duration, adjust: impl FnOnce(&mut ServeConfig)) -> Self {
         let programs_dir = folder.path().join("programs");
         let runner = listen(|listen| {
             runner::router(RunnerConfig { listen, token: RUNNER_TOKEN.into(), idle, programs_dir, max_processes: 4 }).unwrap().0
@@ -73,7 +77,7 @@ impl Gateway {
         };
         let mut haven = None;
         let address = listen(|listen| {
-            let config = ServeConfig {
+            let mut config = ServeConfig {
                 listen,
                 public_url: format!("http://{listen}").parse().unwrap(),
                 data_dir: folder.path().into(),
@@ -84,7 +88,12 @@ impl Gateway {
                 browser_url: browser.map(|browser| format!("http://{browser}").parse().unwrap()),
                 browser_token: Some(BROWSER_TOKEN.into()),
                 catalog_url: format!("http://{listen}/no-catalog/").parse().unwrap(),
+                npm_url: format!("http://{listen}/no-npm/").parse().unwrap(),
+                pypi_url: format!("http://{listen}/no-pypi/").parse().unwrap(),
+                package_age: 3,
+                allow_password: false,
             };
+            adjust(&mut config);
             haven = Some(Haven::open(config).unwrap());
             serve::router(haven.clone().unwrap())
         })

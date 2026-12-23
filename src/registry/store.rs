@@ -80,7 +80,7 @@ mod tests {
     use std::collections::BTreeSet;
 
     use super::*;
-    use crate::registry::{ServerSpec, Transport};
+    use crate::registry::{LoginOptions, ServerSpec, Transport};
 
     fn open(folder: &tempfile::TempDir, secret: &str) -> anyhow::Result<(Store, Registry)> {
         Store::open(Arc::new(Vault::open(folder.path(), secret)?))
@@ -89,7 +89,7 @@ mod tests {
     fn example() -> ServerSpec {
         let headers = [("X-Api-Key".to_owned(), "very-secret".to_owned())].into();
         let url = "https://mcp.example.com/mcp".parse().unwrap();
-        let transport = Transport::Http { url, headers, client: None };
+        let transport = Transport::Http { url, headers, client: None, login: LoginOptions::default() };
         ServerSpec { name: "example".into(), enabled: true, hidden_tools: BTreeSet::default(), guard: false, transport }
     }
 

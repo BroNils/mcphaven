@@ -8,7 +8,7 @@ use serde_json::json;
 use url::Url;
 
 use super::token::LARGEST_ANSWER;
-use crate::util;
+use crate::{outside, state::Haven, util};
 
 /// Everything needed to start a login for one MCP server.
 #[derive(Debug)]
@@ -16,6 +16,8 @@ pub struct Endpoints {
     pub resource: String,
     pub scope: Option<String>,
     pub login: LoginServer,
+    /// Whether all this is on the internet, and has to stay there.
+    pub is_public: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -26,6 +28,8 @@ pub struct LoginServer {
     pub registration_endpoint: Option<Url>,
     #[serde(default)]
     pub client_id_metadata_document_supported: bool,
+    #[serde(default)]
+    scopes_supported: Vec<String>,
 }
 
 #[derive(Deserialize)]
@@ -39,8 +43,11 @@ struct ProtectedResource {
 
 /// Finds out where a server wants people to log in: RFC 9728 first, then the server's own origin, as servers written
 /// before that RFC expect.
-pub async fn discover(http: &Client, server: &Url) -> anyhow::Result<Endpoints> {
-    let challenge = challenge(http, server).await?;
+pub async fn discover(haven: &Haven, server: &Url) -> anyhow::Result<Endpoints> {
+    let challenge = challenge(&haven.http, server).await?;
+    // The server chooses the addresses from here on.
+    let is_public = !outside::is_own(server).await;
+    let http = (if is_public { &haven.outside } else { &haven.http }, is_public);
     let advertised =
         challenge.as_deref().and_then(|value| parameter(value, "resource_metadata")).and_then(|url| url.parse().ok());
     let places = advertised.into_iter().chain(well_known(server, "oauth-protected-resource"));
@@ -63,6 +70,10 @@ pub async fn discover(http: &Client, server: &Url) -> anyhow::Result<Endpoints> 
     if login.issuer.trim_end_matches('/') != issuer.as_str().trim_end_matches('/') {
         bail!("{issuer} describes the login of someone else ({})", login.issuer);
     }
+    let named = [Some(&login.token_endpoint), login.registration_endpoint.as_ref()];
+    if is_public && named.into_iter().flatten().any(outside::is_inside_literal) {
+        bail!("{issuer} names an address that is not on the internet");
+    }
     // The browser is sent there, so it has to be a web page and not, say, a script.
     if !matches!(login.authorization_endpoint.scheme(), "https" | "http") {
         bail!("the login page has an unusable address ({})", login.authorization_endpoint);
@@ -70,11 +81,21 @@ pub async fn discover(http: &Client, server: &Url) -> anyhow::Result<Endpoints> 
 
     let requested = challenge.as_deref().and_then(|value| parameter(value, "scope"));
     let supported = resource.as_ref().map(|resource| resource.scopes_supported.join(" ")).filter(|scopes| !scopes.is_empty());
+    let scope = requested.or(supported).map(|scope| with_offline_access(scope, &login));
     Ok(Endpoints {
-        scope: requested.or(supported),
+        scope,
         resource: resource.and_then(|resource| resource.resource).unwrap_or_else(|| server.to_string()),
         login,
+        is_public,
     })
+}
+
+/// Some login servers give out refresh tokens only if they are asked for this scope. Without one, the login ends after an
+/// hour or so.
+fn with_offline_access(scope: String, login: &LoginServer) -> String {
+    const OFFLINE: &str = "offline_access";
+    let is_offered = login.scopes_supported.iter().any(|supported| supported == OFFLINE);
+    if is_offered && !scope.split(' ').any(|part| part == OFFLINE) { format!("{scope} {OFFLINE}") } else { scope }
 }
 
 /// Whether a login for `resource` is meant for `server`: the same origin, and the same path or one above it.
@@ -144,8 +165,11 @@ fn at(base: &Url, path: &str) -> Url {
 }
 
 /// The first place that answers with the expected document.
-async fn first<T: DeserializeOwned>(http: &Client, places: impl IntoIterator<Item = Url>) -> Option<T> {
+async fn first<T: DeserializeOwned>((http, is_public): (&Client, bool), places: impl IntoIterator<Item = Url>) -> Option<T> {
     for place in places {
+        if is_public && outside::is_inside_literal(&place) {
+            continue;
+        }
         let request = http.get(place).timeout(Duration::from_secs(15)).header(header::ACCEPT, "application/json");
         if let Ok(answer) = request.send().await
             && answer.status().is_success()

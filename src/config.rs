@@ -54,6 +54,16 @@ pub struct ServeConfig {
     /// The MCP registry that the dashboard searches.
     #[arg(long, env = "MCPHAVEN_CATALOG_URL", default_value = "https://registry.modelcontextprotocol.io/")]
     pub catalog_url: Url,
+    #[arg(long, env = "MCPHAVEN_NPM_URL", default_value = "https://registry.npmjs.org/")]
+    pub npm_url: Url,
+    #[arg(long, env = "MCPHAVEN_PYPI_URL", default_value = "https://pypi.org/")]
+    pub pypi_url: Url,
+    /// Days a version of a package has to be out before it is offered. Hijacked releases are usually found sooner.
+    #[arg(long, env = "MCPHAVEN_PACKAGE_AGE", default_value = "3")]
+    pub package_age: u64,
+    /// Let the password in even if the settings allow passkeys only. For when the passkeys are lost.
+    #[arg(long, env = "MCPHAVEN_ALLOW_PASSWORD")]
+    pub allow_password: bool,
 }
 
 #[derive(Args, Clone)]

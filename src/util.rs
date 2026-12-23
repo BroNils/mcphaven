@@ -20,6 +20,21 @@ pub fn date(seconds: u64) -> String {
     format!("{:04}-{month:02}-{day:02}", era * 400 + year + u64::from(month <= 2))
 }
 
+/// Unix time of `2026-12-23T10:20:30.123Z`. Registries always write UTC.
+pub fn timestamp(text: &str) -> Option<u64> {
+    let number = |range: std::ops::Range<usize>| text.get(range)?.parse::<u64>().ok();
+    let (year, month, day) = (number(0..4)?, number(5..7)?, number(8..10)?);
+    let seconds = number(11..13)? * 3600 + number(14..16)? * 60 + number(17..19)?;
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || year < 1970 {
+        return None;
+    }
+    // The way back in `date`.
+    let year = year - u64::from(month <= 2);
+    let day = (153 * (if month > 2 { month - 3 } else { month + 9 }) + 2) / 5 + day - 1;
+    let days = year * 365 + year / 4 - year / 100 + year / 400 + day;
+    Some((days - 719_468) * 86_400 + seconds)
+}
+
 pub fn random_bytes<const N: usize>() -> [u8; N] {
     let mut bytes = [0; N];
     getrandom::fill(&mut bytes).expect("the operating system provides randomness");
@@ -52,7 +67,7 @@ pub fn same_secret(left: &str, right: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::date;
+    use super::{date, timestamp};
 
     #[test]
     fn dates_are_right_around_leap_days() {
@@ -60,6 +75,7 @@ mod tests {
             [(0, "1970-01-01"), (951_782_400, "2000-02-29"), (1_709_251_200, "2024-03-01"), (1_798_761_599, "2026-12-31")];
         for (seconds, text) in expected {
             assert_eq!(date(seconds), text);
+            assert_eq!(timestamp(&format!("{text}T23:59:59.5Z")), Some(seconds / 86_400 * 86_400 + 86_399));
         }
     }
 }

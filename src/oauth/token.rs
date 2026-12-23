@@ -2,7 +2,6 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::{Context, bail};
 use axum::http::{HeaderValue, StatusCode};
-use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use tokio::time;
 use url::Url;
@@ -37,6 +36,9 @@ pub struct Grant {
     pub token_endpoint: Url,
     pub client: OAuthClient,
     pub resource: String,
+    /// Whether the login server is on the internet, and has to stay there.
+    #[serde(default)]
+    pub is_public: bool,
 }
 
 #[derive(Deserialize)]
@@ -78,11 +80,12 @@ impl Credentials {
 
 impl Grant {
     /// Asks the token endpoint for tokens. `fields` says what is offered in return: a code or a refresh token.
-    pub(super) async fn request(&self, http: &Client, fields: &[(&str, &str)]) -> Result<Credentials, TokenError> {
+    pub(super) async fn request(&self, haven: &Haven, fields: &[(&str, &str)]) -> Result<Credentials, TokenError> {
         let mut form = vec![("client_id", self.client.id.as_str()), ("resource", &self.resource)];
         form.extend(self.client.secret.as_deref().map(|secret| ("client_secret", secret)));
         form.extend(fields);
-        let answer = http
+        let answer = haven
+            .client_for(self.is_public)
             .post(self.token_endpoint.clone())
             .timeout(Duration::from_secs(20))
             .header("accept", "application/json")
@@ -143,7 +146,7 @@ async fn renew_once(haven: &Arc<Haven>, server: &Server, spent: &Arc<Credentials
     }
     let Some(refresh_token) = &spent.refresh_token else { bail!("this login cannot be renewed") };
     let fields = [("grant_type", "refresh_token"), ("refresh_token", refresh_token)];
-    match spent.grant.request(&haven.http, &fields).await {
+    match spent.grant.request(haven, &fields).await {
         Ok(mut renewed) => {
             // No new refresh token means the old one stays valid.
             renewed.refresh_token = renewed.refresh_token.or_else(|| spent.refresh_token.clone());

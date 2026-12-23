@@ -5,6 +5,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use url::Url;
+use webauthn_rs::prelude::Passkey;
 
 use crate::oauth::Credentials;
 
@@ -57,6 +58,8 @@ pub enum Transport {
         /// Needed only when the login server does not let clients register themselves.
         #[serde(default)]
         client: Option<OAuthClient>,
+        #[serde(default, skip_serializing_if = "LoginOptions::is_empty")]
+        login: LoginOptions,
     },
     /// A program the runner starts and talks to over stdio.
     Local {
@@ -81,6 +84,23 @@ pub struct OAuthClient {
     pub secret: Option<String>,
 }
 
+/// For login servers that want something the protocol does not provide for.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+pub struct LoginOptions {
+    /// Instead of what the server asks for.
+    #[serde(default)]
+    pub scope: Option<String>,
+    /// Added to the address of the login page.
+    #[serde(default)]
+    pub parameters: BTreeMap<String, String>,
+}
+
+impl LoginOptions {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 pub fn new_home() -> String {
     // Lowercase hexadecimal: safe in a path, whatever the file system thinks of capitals.
     format!("{:016x}", u64::from_be_bytes(crate::util::random_bytes()))
@@ -98,6 +118,12 @@ pub(super) struct Snapshot {
     pub key: Option<String>,
     #[serde(default)]
     pub notify: Option<Url>,
+    #[serde(default)]
+    pub passkeys: BTreeMap<String, Passkey>,
+    #[serde(default)]
+    pub only_passkeys: bool,
+    #[serde(default)]
+    pub sessions_since: u64,
     pub servers: Vec<SavedServer>,
 }
 

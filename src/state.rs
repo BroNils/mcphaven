@@ -18,13 +18,14 @@ use url::Url;
 
 use crate::{
     activity::Activity,
-    admin::Sessions,
+    admin::{Passkeys, Sessions},
     browser::BrowserClient,
     config::ServeConfig,
     definitions,
     error::ApiError,
     gateway,
     oauth::{Credentials, PendingLogins},
+    outside::{self, OnlyOutside},
     registry::{Registry, Server, Store, Vault},
     runner::{self, RunnerClient},
 };
@@ -33,6 +34,9 @@ use crate::{
 pub struct Haven {
     pub config: ServeConfig,
     pub http: reqwest::Client,
+    /// For addresses that others have chosen. Reaches nothing in the owner's own network.
+    pub outside: reqwest::Client,
+    pub passkeys: Passkeys,
     pub runner: Option<RunnerClient>,
     pub browser: Option<BrowserClient>,
     pub sessions: Sessions,
@@ -56,13 +60,22 @@ impl Haven {
     pub fn open(config: ServeConfig) -> anyhow::Result<Arc<Self>> {
         let vault = Arc::new(Vault::open(&config.data_dir, &config.secret)?);
         let (store, registry) = Store::open(Arc::clone(&vault))?;
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("mcphaven/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .tcp_nodelay(true)
-            .http2_adaptive_window(true)
-            .redirect(redirect::Policy::custom(follow))
-            .build()?;
+        let client = || {
+            reqwest::Client::builder()
+                .user_agent(concat!("mcphaven/", env!("CARGO_PKG_VERSION")))
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .tcp_nodelay(true)
+                .http2_adaptive_window(true)
+        };
+        let http = client().redirect(redirect::Policy::custom(follow)).build()?;
+        let stay_outside = redirect::Policy::custom(|attempt| {
+            if outside::is_inside_literal(attempt.url()) {
+                attempt.error("it redirects to an internal address")
+            } else {
+                follow(attempt)
+            }
+        });
+        let outside = client().redirect(stay_outside).dns_resolver(OnlyOutside).build()?;
         let runner = config.runner_url.clone().zip(config.runner_token.clone());
         let browser = config.browser_url.clone().zip(config.browser_token.clone());
         let haven = Arc::new(Self {
@@ -74,6 +87,8 @@ impl Haven {
             runner: runner.map(|(url, token)| RunnerClient::new(url, &token, http.clone())).transpose()?,
             browser: browser.map(|(url, token)| BrowserClient::new(url, token, http.clone())),
             sessions: Sessions::new(&config),
+            passkeys: Passkeys::new(&config.public_url),
+            outside,
             logins: PendingLogins::default(),
             registry: ArcSwap::from_pointee(registry),
             store: Arc::new(Mutex::new(store)),
@@ -98,6 +113,10 @@ impl Haven {
     /// Address of every server, up to its name.
     pub fn endpoint(&self) -> Url {
         self.config.public_url.join("mcp/").expect("a fixed path joins any address")
+    }
+
+    pub fn client_for(&self, is_public: bool) -> &reqwest::Client {
+        if is_public { &self.outside } else { &self.http }
     }
 
     /// Where the dashboard shows a server.

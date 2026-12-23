@@ -8,7 +8,7 @@ use url::Url;
 
 use crate::{
     admin::Draft,
-    registry::{Transport, new_home, slug},
+    registry::{LoginOptions, Transport, new_home, slug},
     state::Haven,
     util,
 };
@@ -177,7 +177,7 @@ fn remote(remotes: Vec<Remote>) -> Option<(Transport, Vec<Field>)> {
     let usable = |remote: &Remote| remote.kind == "streamable-http" && !remote.url.contains('{');
     let remote = remotes.into_iter().find(usable)?;
     let (headers, fields) = inputs(remote.headers);
-    Some((Transport::Http { url: remote.url.parse().ok()?, headers, client: None }, fields))
+    Some((Transport::Http { url: remote.url.parse().ok()?, headers, client: None, login: LoginOptions::default() }, fields))
 }
 
 fn package(packages: Vec<Package>) -> Option<(Transport, Vec<Field>)> {
@@ -245,7 +245,12 @@ mod tests {
         }))
         .unwrap();
         let headers = [("Authorization".to_owned(), String::new())].into();
-        let transport = Transport::Http { url: "https://example.com/mcp".parse().unwrap(), headers, client: None };
+        let transport = Transport::Http {
+            url: "https://example.com/mcp".parse().unwrap(),
+            headers,
+            client: None,
+            login: LoginOptions::default(),
+        };
         assert_eq!(entry.draft, Draft { name: "the-thing".into(), transport });
         assert_eq!((entry.fields[0].required, entry.website), (true, None));
     }

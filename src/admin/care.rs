@@ -45,6 +45,24 @@ async fn set_target(haven: &Arc<Haven>, target: Option<Url>) -> Result<StatusCod
         .await
 }
 
+#[derive(Deserialize)]
+pub struct Choice {
+    only: bool,
+}
+
+/// Decides whether the password still opens the dashboard.
+pub async fn only_passkeys(State(haven): Shared, Json(choice): Json<Choice>) -> Result<StatusCode, ApiError> {
+    haven
+        .update(|registry| {
+            if choice.only && registry.passkeys.is_empty() {
+                return Err(ApiError::Invalid("Add a passkey first.".into()));
+            }
+            registry.only_passkeys = choice.only;
+            Ok(StatusCode::NO_CONTENT)
+        })
+        .await
+}
+
 pub async fn backup(State(haven): Shared) -> Result<Response, ApiError> {
     let name = format!("attachment; filename=\"mcphaven-{}.bin\"", util::date(util::now()));
     let headers = [(header::CONTENT_TYPE, "application/octet-stream".to_owned()), (header::CONTENT_DISPOSITION, name)];
