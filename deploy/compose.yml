@@ -9,12 +9,15 @@ services:
       MCPHAVEN_PUBLIC_URL: ${MCPHAVEN_PUBLIC_URL:?run setup.sh first}
       MCPHAVEN_SECRET: ${MCPHAVEN_SECRET:?run setup.sh first}
       MCPHAVEN_PASSWORD: ${MCPHAVEN_PASSWORD:?run setup.sh first}
+      MCPHAVEN_ALLOW_PASSWORD: ${MCPHAVEN_ALLOW_PASSWORD:-false}
+      MCPHAVEN_PACKAGE_AGE: ${MCPHAVEN_PACKAGE_AGE:-3}
       MCPHAVEN_RUNNER_URL: http://runner:8081
       MCPHAVEN_RUNNER_TOKEN: ${MCPHAVEN_RUNNER_TOKEN:?run setup.sh first}
       MCPHAVEN_BROWSER_URL: http://browser:8082
       MCPHAVEN_BROWSER_TOKEN: ${MCPHAVEN_BROWSER_TOKEN:?run setup.sh again}
     # Only this machine: a reverse proxy adds HTTPS.
     ports: ["127.0.0.1:${MCPHAVEN_PORT:-3220}:8080"]
+    networks: [default, programs, pages]
     volumes: ["data:/data"]
     read_only: true
     cap_drop: [ALL]
@@ -32,12 +35,21 @@ services:
     environment:
       MCPHAVEN_RUNNER_TOKEN: ${MCPHAVEN_RUNNER_TOKEN:?run setup.sh first}
       MCPHAVEN_IDLE_SECONDS: ${MCPHAVEN_IDLE_SECONDS:-1800}
+      MCPHAVEN_MAX_PROCESSES: ${MCPHAVEN_MAX_PROCESSES:-12}
+      MCPHAVEN_LOCAL_NETWORK: ${MCPHAVEN_LOCAL_NETWORK:-false}
+      # Packages, and the packages those need, are not installed on the day they come out.
+      npm_config_min_release_age: ${MCPHAVEN_PACKAGE_AGE:-3}
+      UV_EXCLUDE_NEWER: ${MCPHAVEN_PACKAGE_AGE:-3} days
+    networks: [programs]
     # Downloaded packages and logins of local servers.
     volumes: ["homes:/programs"]
     init: true
-    # What it takes to give every program a user of its own, and nothing else.
+    read_only: true
+    tmpfs: [/tmp]
+    # What it takes to give every program a user of its own and to keep it out of the local network, and nothing else.
+    # The programs themselves have none of this.
     cap_drop: [ALL]
-    cap_add: [CHOWN, KILL, SETGID, SETUID]
+    cap_add: [CHOWN, KILL, NET_ADMIN, SETGID, SETUID]
     security_opt: ["no-new-privileges:true"]
     mem_limit: ${MCPHAVEN_RUNNER_MEMORY:-1g}
     pids_limit: 512
@@ -49,6 +61,7 @@ services:
     restart: unless-stopped
     environment:
       MCPHAVEN_BROWSER_TOKEN: ${MCPHAVEN_BROWSER_TOKEN:?run setup.sh again}
+    networks: [pages]
     init: true
     read_only: true
     tmpfs: [/tmp]
@@ -58,6 +71,45 @@ services:
     pids_limit: 512
     logging: *logging
 
+  # HTTPS with a certificate that renews itself, for machines without a reverse proxy. "setup.sh --https" switches it on.
+  https:
+    image: caddy:2.11-alpine
+    profiles: [https]
+    restart: unless-stopped
+    environment:
+      MCPHAVEN_PUBLIC_URL: ${MCPHAVEN_PUBLIC_URL:?run setup.sh first}
+    # Addresses can contain a key, so requests do not go into the log, not even those that fail.
+    command:
+      - sh
+      - -c
+      - |
+        caddy run --adapter caddyfile --config - <<'EOF'
+        {
+          admin off
+          log {
+            exclude http.log.error
+          }
+        }
+        {$$MCPHAVEN_PUBLIC_URL} {
+          reverse_proxy haven:8080
+        }
+        EOF
+    ports: ["80:80", "443:443", "443:443/udp"]
+    volumes: ["certificates:/data"]
+    read_only: true
+    tmpfs: [/config, /tmp]
+    cap_drop: [ALL]
+    cap_add: [NET_BIND_SERVICE]
+    security_opt: ["no-new-privileges:true"]
+    mem_limit: 128m
+    logging: *logging
+
+# The runner and the browser see the gateway, but not each other.
+networks:
+  programs:
+  pages:
+
 volumes:
   data:
   homes:
+  certificates:

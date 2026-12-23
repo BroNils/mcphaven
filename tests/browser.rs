@@ -104,7 +104,7 @@ async fn a_person_logs_in_to_a_local_server_in_the_built_in_browser() {
         screen.wait_for(b's', state("Form")).await;
         time::sleep(Duration::from_millis(300)).await;
         let enter = |down: bool| json!({ "kind": "key", "down": down, "key": "Enter", "code": "Enter", "number": 13 });
-        gateway.post("/api/browser/input", json!([{ "kind": "text", "text": "raka @1" }, enter(true), enter(false)])).await;
+        gateway.post("/api/browser/input", json!([{ "kind": "text", "text": "ada @1" }, enter(true), enter(false)])).await;
 
         // The dashboard carries the request to localhost over to the program, and the answer back.
         let request = screen.wait_for(b'r', |part| String::from_utf8_lossy(part).contains("/callback")).await;
@@ -121,7 +121,7 @@ async fn a_person_logs_in_to_a_local_server_in_the_built_in_browser() {
         assert!(time::timeout(Duration::from_secs(5), screen.answer.bytes_stream().for_each(async |_| {})).await.is_ok());
     };
     let (stream, ()) = future::join(call, person).await;
-    assert!(stream.contains("/callback?user=raka+%401"), "{stream}");
+    assert!(stream.contains("/callback?user=ada+%401"), "{stream}");
 }
 
 #[tokio::test(flavor = "multi_thread")]
