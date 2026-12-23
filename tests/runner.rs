@@ -98,7 +98,8 @@ async fn programs_see_their_variables_and_none_of_ours() {
 async fn a_program_that_quits_is_started_again() {
     let gateway = Gateway::start().await;
     gateway.add("local", program()).await;
-    assert_eq!(events(&call(&gateway, json!(1), "quit", json!({})).await), Vec::<Value>::new());
+    let failed = events(&call(&gateway, json!(1), "quit", json!({})).await);
+    assert_eq!((&failed[0]["id"], &failed[0]["error"]["code"]), (&json!(1), &json!(-32603)), "nobody waits in vain");
     assert_eq!(text(&call(&gateway, json!(2), "echo", json!({ "arguments": { "text": "back" } })).await), "back");
 }
 
@@ -184,7 +185,8 @@ async fn a_client_can_cancel_its_own_request_and_no_other() {
 async fn a_program_that_closes_its_output_is_started_again() {
     let gateway = Gateway::start().await;
     gateway.add("local", program()).await;
-    assert_eq!(events(&call(&gateway, json!(1), "close", json!({})).await), Vec::<Value>::new());
+    let failed = events(&call(&gateway, json!(1), "close", json!({})).await);
+    assert_eq!((&failed[0]["id"], &failed[0]["error"]["code"]), (&json!(1), &json!(-32603)), "nobody waits in vain");
     assert_eq!(text(&call(&gateway, json!(2), "echo", json!({ "arguments": { "text": "back" } })).await), "back");
 }
 
@@ -349,6 +351,7 @@ async fn every_client_has_a_process_of_its_own() {
     assert_eq!(bye.status(), StatusCode::NO_CONTENT);
     assert!(!std::path::Path::new(&format!("/proc/{}", pid.split(' ').next().unwrap())).exists());
     assert_eq!(first.call("pid", json!({})).await.status(), StatusCode::NOT_FOUND, "which tells the client to begin anew");
+    assert_eq!(gateway.server("local").await["failures"], json!([]), "and is no failure");
     second.pid().await;
 
     let stranger = gateway.http.post(&first.address).json(&json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));

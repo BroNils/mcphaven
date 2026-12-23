@@ -31,6 +31,7 @@ use crate::{
 /// Large enough for tools that take files as base64, small enough that a mistake cannot exhaust the memory.
 pub const LARGEST_REQUEST: usize = 32 * 1024 * 1024;
 const LONGEST_EXPLANATION: usize = 16 * 1024;
+const SESSION: HeaderName = HeaderName::from_static("mcp-session-id");
 const ACCEL_BUFFERING: HeaderName = HeaderName::from_static("x-accel-buffering");
 
 pub async fn handle(
@@ -124,6 +125,7 @@ async fn serve(
         request_headers.remove(header::ACCEPT_ENCODING);
     }
 
+    let has_session = request_headers.contains_key(SESSION);
     let started = Instant::now();
     let answer = forward(haven, &server, method, request_headers, request_body.clone()).await;
     let answer = settle(haven, &server, answer).await;
@@ -141,7 +143,10 @@ async fn serve(
         && is_action
         && !answer.status().is_success()
     {
-        haven.activity.record(request, elapsed, Outcome::Failed, Some(format!("the server answered {}", answer.status())));
+        // A session that has ended is nothing to worry about: the client begins a new one and asks again.
+        if !(has_session && answer.status() == StatusCode::NOT_FOUND) {
+            haven.activity.record(request, elapsed, Outcome::Failed, Some(format!("the server answered {}", answer.status())));
+        }
     } else if is_action && let Ok(answer) = answer {
         return relay_call(haven, &server, request, started, answer, ());
     }

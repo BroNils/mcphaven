@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Sets the published images up the way the README says, as an update of the last 0.2 and afresh, and looks at what only a
 # real installation can show: containers, users, networks, HTTPS, npx, uvx and the built-in browser.
-# Usage: MCPHAVEN_VERSION=<tag> scripts/smoke.sh   (needs ports 80, 443 and 3220, and jq)
+# Usage: MCPHAVEN_VERSION=<tag> scripts/smoke.sh   (needs ports 3220 and 8443, and jq)
 set -euo pipefail
 
 deploy="$(cd "$(dirname "$0")/../deploy" && pwd)"
@@ -54,7 +54,9 @@ docker compose down --volumes
 rm .env
 
 step "a fresh installation with HTTPS"
-sh setup.sh https://localhost --https > /dev/null
+sh setup.sh https://localhost:8443 --https > /dev/null
+# Ports 80 and 443 may be taken where this runs.
+printf 'services:\n  https:\n    ports: !override ["8443:8443"]\n' > compose.override.yml
 docker compose up --detach --wait
 sign_in
 api "$gateway/api/servers" -d "$servers"
@@ -65,7 +67,7 @@ step "every client has a process of its own, without npx around it"
 key="$(key)"
 hello='{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"smoke","version":"1"}}}'
 mcp() { curl -fsSk -H "authorization: Bearer $key" -H 'content-type: application/json' -H 'accept: application/json, text/event-stream' "$@"; }
-for _ in 1 2; do mcp https://localhost/mcp/npx -d "$hello" > /dev/null; done
+for _ in 1 2; do mcp https://localhost:8443/mcp/npx -d "$hello" > /dev/null; done
 [ "$(api "$gateway/api/state" | jq '.servers[] | select(.name == "npx") | .processes')" = 2 ]
 commands="$(docker compose exec -T runner sh -c 'cat /proc/[0-9]*/cmdline 2> /dev/null' | tr '\0' ' ')"
 if grep -q 'npm exec' <<< "$commands"; then fail "npx is still there"; fi
@@ -73,9 +75,9 @@ docker compose exec -T runner cat /sys/fs/cgroup/memory.current | awk '{ print "
 
 step "one address has the tools of all, and streams through the proxy"
 # The first line of the stream has to arrive while it is open.
-(mcp -N --max-time 8 -H 'accept: text/event-stream' https://localhost/mcp -D stream-headers || true) > stream &
-session="$(mcp https://localhost/mcp -d "$hello" -D - -o /dev/null | sed -n 's/^mcp-session-id: \(.*\)\r$/\1/Ip')"
-tools="$(mcp https://localhost/mcp -H "mcp-session-id: $session" -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | sed 's/^data: //' | grep '^{')"
+(mcp -N --max-time 8 -H 'accept: text/event-stream' https://localhost:8443/mcp -D stream-headers || true) > stream &
+session="$(mcp https://localhost:8443/mcp -d "$hello" -D - -o /dev/null | sed -n 's/^mcp-session-id: \(.*\)\r$/\1/Ip')"
+tools="$(mcp https://localhost:8443/mcp -H "mcp-session-id: $session" -d '{"jsonrpc":"2.0","id":2,"method":"tools/list"}' | sed 's/^data: //' | grep '^{')"
 jq -e '[.result.tools[].name | split("__")[0]] | unique == ["npx", "uvx"]' <<< "$tools"
 wait $!
 grep -qi '^content-type: text/event-stream' stream-headers
@@ -118,8 +120,8 @@ api "$gateway/api/browser" -X DELETE
 
 step "what was set up survives a restart"
 # A client that listens must not keep the runner from stopping.
-session="$(mcp https://localhost/mcp/npx -d "$hello" -D - -o /dev/null | sed -n 's/^mcp-session-id: \(.*\)\r$/\1/Ip')"
-(mcp -N -H 'accept: text/event-stream' -H "mcp-session-id: $session" https://localhost/mcp/npx || true) > /dev/null 2>&1 &
+session="$(mcp https://localhost:8443/mcp/npx -d "$hello" -D - -o /dev/null | sed -n 's/^mcp-session-id: \(.*\)\r$/\1/Ip')"
+(mcp -N -H 'accept: text/event-stream' -H "mcp-session-id: $session" https://localhost:8443/mcp/npx || true) > /dev/null 2>&1 &
 sleep 1
 SECONDS=0
 docker compose restart runner

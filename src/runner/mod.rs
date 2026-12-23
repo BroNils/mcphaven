@@ -323,7 +323,10 @@ fn settle_version(greeting: &mut Value, wanted: Option<&Value>) {
 fn stream_answer(call: Call) -> Response {
     events(stream::unfold(Some(call), async |call| {
         let mut call = call?;
-        let message = call.next().await?;
+        let message = match call.next().await {
+            Some(message) => message,
+            None => call.failure()?,
+        };
         let finished = message.get("method").is_none();
         Some((message, (!finished).then_some(call)))
     }))

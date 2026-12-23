@@ -150,10 +150,10 @@ impl Process {
         let progress_token = token.map(|token| std::mem::replace(token, number.into()));
         let (sender, answers) = mpsc::unbounded_channel();
         if let Some(waiting) = link.waiting().as_mut() {
-            waiting.insert(number, Waiting { id, progress_token, answers: sender, is_stream });
+            waiting.insert(number, Waiting { id: id.clone(), progress_token, answers: sender, is_stream });
             link.send(&Value::Object(message));
         }
-        Call { link: Arc::clone(link), number, answers }
+        Call { link: Arc::clone(link), id, number, answers }
     }
 
     /// Hands over a message that gets no answer.
@@ -268,6 +268,8 @@ fn refusal(id: &Value, message: &Value) -> Value {
 /// A request on its way. Dropping it before the answer arrived tells the program to stop working on it.
 pub struct Call {
     link: Arc<Link>,
+    /// What the client calls it.
+    id: Value,
     number: u64,
     answers: mpsc::UnboundedReceiver<Value>,
 }
@@ -276,6 +278,15 @@ impl Call {
     /// The next progress report or the answer. `None` when the program has ended.
     pub async fn next(&mut self) -> Option<Value> {
         self.answers.recv().await
+    }
+
+    /// For a client that would otherwise wait for an answer that cannot come. One that has cancelled does not wait.
+    pub fn failure(&self) -> Option<Value> {
+        if self.link.waiting().is_some() {
+            return None;
+        }
+        let error = json!({ "code": -32603, "message": "the program stopped before it answered" });
+        Some(json!({ "jsonrpc": "2.0", "id": self.id, "error": error }))
     }
 
     pub async fn answer(&mut self) -> Option<Value> {
